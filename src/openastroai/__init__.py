@@ -7,10 +7,18 @@ from .eval import (
     evaluate_deconv_suite,
     evaluate_denoise_suite,
     evaluate_starsep_suite,
+    generate_scientific_report,
     measure_object_shape,
     multiscale_tgv_denoise,
 )
-from .export import TiledDenoiser, TiledStarSeparator
+from .export import (
+    TiledDenoiser,
+    TiledStarSeparator,
+    build_release_manifest,
+    export_coreml,
+    export_onnx,
+)
+from .io import AstroImage, load_astro_image, read_fits, save_astro_image, write_fits
 from .losses import (
     DeconvCompositeLoss,
     DenoiseCompositeLoss,
@@ -27,8 +35,9 @@ from .models import (
     AstroStarSepNet,
 )
 from .optics import WaveOpticsPSFConfig, WaveOpticsPSFGenerator
+from .runtime import AstroModelRunner, AstroPipeline
 
-__version__ = "0.3.0-dev"
+__version__ = "1.0.0"
 
 __all__ = [
     "__version__",
@@ -36,6 +45,9 @@ __all__ = [
     "AstroDeconvNAFNet",
     "AstroDenoiseConfig",
     "AstroDenoiseNAFNet",
+    "AstroImage",
+    "AstroModelRunner",
+    "AstroPipeline",
     "AstroStarSepConfig",
     "AstroStarSepNet",
     "DeconvCompositeLoss",
@@ -51,10 +63,18 @@ __all__ = [
     "TiledDenoiser",
     "TiledStarSeparator",
     "benchmark_60mp_seamless_tiling",
+    "build_release_manifest",
     "evaluate_corner_coma_stress_test",
     "evaluate_deconv_suite",
     "evaluate_denoise_suite",
     "evaluate_starsep_suite",
+    "export_coreml",
+    "export_onnx",
+    "generate_scientific_report",
+    "load_astro_image",
     "measure_object_shape",
     "multiscale_tgv_denoise",
+    "read_fits",
+    "save_astro_image",
+    "write_fits",
 ]

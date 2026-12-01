@@ -10,8 +10,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from openastroai.models import AstroDenoiseNAFNet
+from openastroai.models import AstroDeconvNAFNet, AstroDenoiseNAFNet, AstroStarSepNet
 
+from .manifest import compute_sha256
+from .onnx_export import TASK_SPECS, load_model_from_checkpoint, wrap_for_export
 from .tiling import TiledDenoiser
 
 
@@ -129,3 +131,190 @@ def benchmark_coreml_42mp(
         "end_to_end_tiled_sec": round(end_to_end_sec, 4),
         "output_shape": list(out_img.shape),
     }
+
+
+def _convert_wrapper_to_coreml(
+    task: str,
+    model: nn.Module,
+    output_path: str | Path,
+    *,
+    tile_size: int = 512,
+    fp16: bool = True,
+    compute_units: str = "ALL",
+) -> Path:
+    import coremltools as ct
+
+    task_norm = task.lower()
+    if task_norm not in TASK_SPECS:
+        raise ValueError(f"Unknown task {task!r}; expected one of {tuple(TASK_SPECS)}")
+    if tile_size <= 0 or tile_size % 16 != 0:
+        raise ValueError(f"tile_size must be a positive multiple of 16, got {tile_size}")
+
+    spec = TASK_SPECS[task_norm]
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    model_cpu = model.eval().cpu().float()
+    cfg = getattr(model_cpu, "config")
+    in_channels = int(cfg.in_channels)
+    wrapper = wrap_for_export(task_norm, model_cpu)
+
+    ex_img = torch.randn(1, in_channels, tile_size, tile_size, dtype=torch.float32)
+    input_names = list(spec["input_names"])
+    output_names = list(spec["output_names"])
+    ct_inputs = [
+        ct.TensorType(name=input_names[0], shape=(1, in_channels, tile_size, tile_size), dtype=np.float32)
+    ]
+
+    if spec["cond_dim"] > 0:
+        ex_cond = torch.tensor([list(spec["default_cond"])], dtype=torch.float32)
+        trace_args: tuple[torch.Tensor, ...] = (ex_img, ex_cond)
+        ct_inputs.append(ct.TensorType(name=input_names[1], shape=(1, int(spec["cond_dim"])), dtype=np.float32))
+    else:
+        trace_args = (ex_img,)
+
+    traced = torch.jit.trace(wrapper, trace_args)
+    cu_map = {
+        "ALL": ct.ComputeUnit.ALL,
+        "CPU_AND_GPU": ct.ComputeUnit.CPU_AND_GPU,
+        "CPU_AND_NE": ct.ComputeUnit.CPU_AND_NE,
+        "CPU_ONLY": ct.ComputeUnit.CPU_ONLY,
+    }
+    cu = cu_map.get(compute_units.upper(), ct.ComputeUnit.ALL)
+    precision = ct.precision.FLOAT16 if fp16 else ct.precision.FLOAT32
+
+    mlmodel = ct.convert(
+        traced,
+        inputs=ct_inputs,
+        outputs=[ct.TensorType(name=output_names[0], dtype=np.float32)],
+        compute_precision=precision,
+        compute_units=cu,
+        minimum_deployment_target=ct.target.macOS14,
+    )
+    mlmodel.save(str(out_path))
+    return out_path
+
+
+def export_starsep_coreml(
+    model: AstroStarSepNet,
+    output_path: str | Path,
+    *,
+    tile_size: int = 512,
+    fp16: bool = True,
+    compute_units: str = "ALL",
+) -> Path:
+    """Trace and convert ``AstroStarSepNet`` to CoreML ``.mlpackage``."""
+    return _convert_wrapper_to_coreml(
+        "starsep",
+        model,
+        output_path,
+        tile_size=tile_size,
+        fp16=fp16,
+        compute_units=compute_units,
+    )
+
+
+def export_deconv_coreml(
+    model: AstroDeconvNAFNet,
+    output_path: str | Path,
+    *,
+    tile_size: int = 512,
+    fp16: bool = True,
+    compute_units: str = "ALL",
+) -> Path:
+    """Trace and convert ``AstroDeconvNAFNet`` to CoreML ``.mlpackage``."""
+    return _convert_wrapper_to_coreml(
+        "deconv",
+        model,
+        output_path,
+        tile_size=tile_size,
+        fp16=fp16,
+        compute_units=compute_units,
+    )
+
+
+def export_coreml(
+    task: str,
+    model_or_checkpoint: nn.Module | str | Path,
+    output_path: str | Path,
+    *,
+    tile_size: int = 512,
+    fp16: bool = True,
+    compute_units: str = "ALL",
+    verify: bool = True,
+) -> dict[str, Any]:
+    """Unified CoreML FP16/FP32 exporter with optional parity verification for all 3 tasks."""
+    import coremltools as ct
+
+    task_norm = task.lower()
+    if task_norm not in TASK_SPECS:
+        raise ValueError(f"Unknown task {task!r}; expected one of {tuple(TASK_SPECS)}")
+
+    if isinstance(model_or_checkpoint, (str, Path)):
+        model = load_model_from_checkpoint(task_norm, model_or_checkpoint, device="cpu")
+    else:
+        model = model_or_checkpoint.eval().cpu().float()
+
+    out_path = _convert_wrapper_to_coreml(
+        task_norm,
+        model,
+        output_path,
+        tile_size=tile_size,
+        fp16=fp16,
+        compute_units=compute_units,
+    )
+
+    spec = TASK_SPECS[task_norm]
+    cfg = getattr(model, "config")
+    in_channels = int(cfg.in_channels)
+    asinh_scale = float(cfg.asinh_scale)
+    report: dict[str, Any] = {
+        "task": task_norm,
+        "architecture": spec["model_name"],
+        "mlpackage": str(out_path),
+        "n_params": int(model.count_parameters()) if hasattr(model, "count_parameters") else None,
+        "tile_size": tile_size,
+        "precision": "fp16" if fp16 else "fp32",
+        "sha256": compute_sha256(out_path),
+    }
+
+    if verify:
+        cu_map = {
+            "ALL": ct.ComputeUnit.ALL,
+            "CPU_AND_GPU": ct.ComputeUnit.CPU_AND_GPU,
+            "CPU_AND_NE": ct.ComputeUnit.CPU_AND_NE,
+            "CPU_ONLY": ct.ComputeUnit.CPU_ONLY,
+        }
+        mlmodel = ct.models.MLModel(str(out_path), compute_units=cu_map.get(compute_units.upper(), ct.ComputeUnit.ALL))
+        wrapper = wrap_for_export(task_norm, model)
+
+        rng = np.random.default_rng(7)
+        sample_np = rng.uniform(0.02, 2.5, size=(1, in_channels, tile_size, tile_size)).astype(np.float32)
+        input_names = list(spec["input_names"])
+        output_name = spec["output_names"][0]
+        feed: dict[str, np.ndarray] = {input_names[0]: sample_np}
+        if spec["cond_dim"] > 0:
+            cond_np = np.array([list(spec["default_cond"])], dtype=np.float32)
+            feed[input_names[1]] = cond_np
+            pt_args: tuple[torch.Tensor, ...] = (torch.from_numpy(sample_np), torch.from_numpy(cond_np))
+        else:
+            pt_args = (torch.from_numpy(sample_np),)
+
+        with torch.no_grad():
+            pt_out = wrapper(*pt_args).numpy()
+
+        for _ in range(2):
+            _ = mlmodel.predict(feed)
+        t0 = time.perf_counter()
+        cm_out = np.asarray(mlmodel.predict(feed)[output_name], dtype=np.float32)
+        single_tile_ms = (time.perf_counter() - t0) * 1000.0
+
+        asinh_mae = float(np.mean(np.abs(np.arcsinh(pt_out / asinh_scale) - np.arcsinh(cm_out / asinh_scale))))
+        report.update(
+            {
+                "single_tile_ms": round(single_tile_ms, 2),
+                "pytorch_vs_coreml_asinh_mae": round(asinh_mae, 6),
+            }
+        )
+
+    return report
