@@ -6,10 +6,13 @@ from .denoise_nafnet import (
     asinh_stretch,
     asinh_unstretch,
 )
+from .starsep_net import AstroStarSepConfig, AstroStarSepNet
 
 __all__ = [
     "AstroDenoiseConfig",
     "AstroDenoiseNAFNet",
+    "AstroStarSepConfig",
+    "AstroStarSepNet",
     "asinh_stretch",
     "asinh_unstretch",
 ]

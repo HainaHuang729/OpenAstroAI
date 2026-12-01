@@ -80,3 +80,61 @@ class TiledDenoiser:
         out = acc / np.maximum(wsum, 1e-8)
         out = out[:, :, :h, :w]
         return out[0] if squeeze_batch else out
+
+
+class TiledStarSeparator(TiledDenoiser):
+    """Seamless Hann-window overlap-tile star separator with exact ``stars = input - starless``."""
+
+    def __init__(
+        self,
+        starless_tile_fn: Callable[[np.ndarray], np.ndarray],
+        *,
+        tile_size: int = 512,
+        overlap: int = 96,
+        batch_size: int = 1,
+    ) -> None:
+        super().__init__(starless_tile_fn, tile_size=tile_size, overlap=overlap)
+        self.batch_size = max(1, int(batch_size))
+
+    def run_separate(self, image: np.ndarray) -> dict[str, np.ndarray]:
+        """Separate ``(1, C, H, W)`` or ``(C, H, W)`` array into reversible ``starless`` and ``stars``."""
+        squeeze_batch = image.ndim == 3
+        arr = image[None, ...] if squeeze_batch else image
+        if arr.ndim != 4 or arr.shape[0] != 1:
+            raise ValueError(f"Expected (C, H, W) or (1, C, H, W), got shape {arr.shape}")
+
+        _, c, h, w = arr.shape
+        ts = self.tile_size
+        pad_h = max(0, ts - h)
+        pad_w = max(0, ts - w)
+        work = (
+            np.pad(arr, ((0, 0), (0, 0), (0, pad_h), (0, pad_w)), mode="reflect")
+            if (pad_h > 0 or pad_w > 0)
+            else arr
+        )
+        _, _, wh, ww = work.shape
+
+        acc = np.zeros((1, c, wh, ww), dtype=np.float32)
+        wsum = np.zeros((1, 1, wh, ww), dtype=np.float32)
+        ys = self._tile_starts(wh)
+        xs = self._tile_starts(ww)
+        win = self._window
+
+        coords = [(y0, x0) for y0 in ys for x0 in xs]
+        bs = self.batch_size
+        for start in range(0, len(coords), bs):
+            chunk = coords[start : start + bs]
+            batch_tiles = np.concatenate(
+                [np.ascontiguousarray(work[:, :, y0 : y0 + ts, x0 : x0 + ts], dtype=np.float32) for y0, x0 in chunk],
+                axis=0,
+            )
+            out_batch = np.asarray(self.tile_fn(batch_tiles), dtype=np.float32)
+            for idx, (y0, x0) in enumerate(chunk):
+                acc[:, :, y0 : y0 + ts, x0 : x0 + ts] += out_batch[idx : idx + 1] * win
+                wsum[:, :, y0 : y0 + ts, x0 : x0 + ts] += win
+
+        starless = (acc / np.maximum(wsum, 1e-8))[:, :, :h, :w]
+        stars = arr.astype(np.float32, copy=False) - starless
+        if squeeze_batch:
+            return {"starless": starless[0], "stars": stars[0]}
+        return {"starless": starless, "stars": stars}

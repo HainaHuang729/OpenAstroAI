@@ -174,6 +174,7 @@ class OnlineAstroPairGenerator:
         self._param_seed_counter = int(cfg.seed)
         self._psf_buf_cache: dict[int, Any] = {}
         self._canvas_cache: dict[int, Any] = {}
+        self._gal_canvas_cache: dict[int, Any] = {}
 
         self.wave_optics = (
             WaveOpticsPSFGenerator(
@@ -257,6 +258,24 @@ class OnlineAstroPairGenerator:
         self._gal_dy = gy.ravel()
         self._gal_dx = gx.ravel()
 
+        sep_stamp = min(49, max(17, (int(cfg.image_size) - 12) | 1))
+        self.starsep_galaxy_bank = ObsCUGalaxyBank.build(
+            n_bank=64,
+            stamp_size=sep_stamp,
+            seed=cfg.seed + 100,
+            backend=self.resolved_backend,
+            dtype=cfg.dtype,
+            resolved_mode=True,
+        )
+        half_sep = sep_stamp // 2
+        gy_sep, gx_sep = xp.meshgrid(
+            xp.arange(-half_sep, half_sep + 1, dtype=xp.int64),
+            xp.arange(-half_sep, half_sep + 1, dtype=xp.int64),
+            indexing="ij",
+        )
+        self._sep_gal_dy = gy_sep.ravel()
+        self._sep_gal_dx = gx_sep.ravel()
+
     def _sample_params_xp(
         self,
         batch_size: int,
@@ -278,66 +297,115 @@ class OnlineAstroPairGenerator:
         xp_dict = {k: to_backend(v, xp, dtype=dt) for k, v in raw_np.items()}
         return xp_dict, raw_np
 
-    def _render_stars_and_galaxies(self, batch_size: int) -> Any:
+    def _render_stars_layer(
+        self,
+        batch_size: int,
+        n_stars: int,
+        *,
+        canvas_cache: dict[int, Any] | None = None,
+        raw_base: float = 0.08,
+        soft_knee: float = 18.0,
+    ) -> tuple[Any, np.ndarray, np.ndarray]:
         xp = self.xp
         dt = self.dt
         cfg = self.config
         h = w = int(cfg.image_size)
-        n_stars = int(cfg.n_stars_per_image)
-        n_gal = int(cfg.n_galaxies_per_image)
+        cache = self._canvas_cache if canvas_cache is None else canvas_cache
 
-        canvas_flat = self._canvas_cache.get(batch_size)
+        canvas_flat = cache.get(batch_size)
         if canvas_flat is None:
             canvas_flat = xp.zeros((batch_size * h * w,), dtype=dt)
-            self._canvas_cache[batch_size] = canvas_flat
+            cache[batch_size] = canvas_flat
         else:
             canvas_flat.fill(dt(0.0))
         batch_offsets = (xp.arange(batch_size, dtype=xp.int64) * (h * w))[:, None]
 
-        # 1. Dense Milky-Way star field: power-law luminosity + HDR soft-knee core
-        if n_stars > 0:
-            sx = self.rng.uniform(2.0, float(w - 3), size=(batch_size, n_stars)).astype(dt, copy=False)
-            sy = self.rng.uniform(2.0, float(h - 3), size=(batch_size, n_stars)).astype(dt, copy=False)
-            u_lum = self.rng.uniform(0.015, 1.0, size=(batch_size, n_stars)).astype(dt, copy=False)
-            raw_flux = dt(0.08) * (u_lum ** dt(-1.25))
-            # Soft-knee HDR compression preventing unphysical float explosions in bright cores
-            flux = dt(18.0) * xp.tanh(raw_flux / dt(18.0))
-
-            ix = xp.floor(sx).astype(xp.int64)
-            iy = xp.floor(sy).astype(xp.int64)
-            fx = sx - ix.astype(dt)
-            fy = sy - iy.astype(dt)
-
-            base_idx = batch_offsets + iy * w + ix
-            _scatter_add(xp, canvas_flat, base_idx.ravel(), (flux * (1.0 - fx) * (1.0 - fy)).ravel())
-            _scatter_add(xp, canvas_flat, (base_idx + 1).ravel(), (flux * fx * (1.0 - fy)).ravel())
-            _scatter_add(xp, canvas_flat, (base_idx + w).ravel(), (flux * (1.0 - fx) * fy).ravel())
-            _scatter_add(xp, canvas_flat, (base_idx + w + 1).ravel(), (flux * fx * fy).ravel())
-
-        # 2. ObsCU background galaxy stamps
-        if n_gal > 0:
-            sg = self.galaxy_bank.stamp_size
-            half_g = sg // 2
-            n_bank = int(self.galaxy_bank.stamps.shape[0])
-
-            bank_idx = self.rng.integers(0, n_bank, size=(batch_size, n_gal)).astype(xp.int64, copy=False)
-            gx = self.rng.integers(half_g, w - half_g, size=(batch_size, n_gal)).astype(xp.int64, copy=False)
-            gy = self.rng.integers(half_g, h - half_g, size=(batch_size, n_gal)).astype(xp.int64, copy=False)
-            scale = (
-                self.rng.uniform(0.5, 1.8, size=(batch_size, n_gal)).astype(dt, copy=False)
-                * dt(cfg.galaxy_flux_scale)
+        if n_stars <= 0:
+            return (
+                canvas_flat.reshape(batch_size, h, w),
+                np.empty((batch_size, 0, 2), dtype=np.float64),
+                np.empty((batch_size, 0), dtype=np.float64),
             )
 
-            stamps = self.galaxy_bank.stamps[bank_idx].reshape(batch_size, n_gal, sg * sg)
-            stamps = stamps * scale[:, :, None]
-            pix_idx = (
-                batch_offsets[:, :, None]
-                + (gy[:, :, None] + self._gal_dy[None, None, :]) * w
-                + (gx[:, :, None] + self._gal_dx[None, None, :])
-            )
-            _scatter_add(xp, canvas_flat, pix_idx.ravel(), stamps.ravel())
+        sx = self.rng.uniform(4.0, float(w - 5), size=(batch_size, n_stars)).astype(dt, copy=False)
+        sy = self.rng.uniform(4.0, float(h - 5), size=(batch_size, n_stars)).astype(dt, copy=False)
+        u_lum = self.rng.uniform(0.015, 1.0, size=(batch_size, n_stars)).astype(dt, copy=False)
+        raw_flux = dt(raw_base) * (u_lum ** dt(-1.25))
+        flux = dt(soft_knee) * xp.tanh(raw_flux / dt(soft_knee))
 
-        return canvas_flat.reshape(batch_size, h, w)
+        ix = xp.floor(sx).astype(xp.int64)
+        iy = xp.floor(sy).astype(xp.int64)
+        fx = sx - ix.astype(dt)
+        fy = sy - iy.astype(dt)
+
+        base_idx = batch_offsets + iy * w + ix
+        _scatter_add(xp, canvas_flat, base_idx.ravel(), (flux * (1.0 - fx) * (1.0 - fy)).ravel())
+        _scatter_add(xp, canvas_flat, (base_idx + 1).ravel(), (flux * fx * (1.0 - fy)).ravel())
+        _scatter_add(xp, canvas_flat, (base_idx + w).ravel(), (flux * (1.0 - fx) * fy).ravel())
+        _scatter_add(xp, canvas_flat, (base_idx + w + 1).ravel(), (flux * fx * fy).ravel())
+
+        coords_np = np.stack([to_numpy(sy), to_numpy(sx)], axis=-1).astype(np.float64)
+        flux_np = np.asarray(to_numpy(flux), dtype=np.float64)
+        return canvas_flat.reshape(batch_size, h, w), coords_np, flux_np
+
+    def _render_galaxies_layer(
+        self,
+        batch_size: int,
+        n_gal: int,
+        *,
+        canvas_cache: dict[int, Any] | None = None,
+        bank: ObsCUGalaxyBank | None = None,
+        gal_dy: Any | None = None,
+        gal_dx: Any | None = None,
+    ) -> tuple[Any, np.ndarray]:
+        xp = self.xp
+        dt = self.dt
+        cfg = self.config
+        cache = self._gal_canvas_cache if canvas_cache is None else canvas_cache
+        h = w = int(cfg.image_size)
+        gal_bank = self.galaxy_bank if bank is None else bank
+        dy = self._gal_dy if gal_dy is None else gal_dy
+        dx = self._gal_dx if gal_dx is None else gal_dx
+
+        canvas_flat = cache.get(batch_size)
+        if canvas_flat is None:
+            canvas_flat = xp.zeros((batch_size * h * w,), dtype=dt)
+            cache[batch_size] = canvas_flat
+        else:
+            canvas_flat.fill(dt(0.0))
+        batch_offsets = (xp.arange(batch_size, dtype=xp.int64) * (h * w))[:, None]
+
+        if n_gal <= 0:
+            return canvas_flat.reshape(batch_size, h, w), np.empty((batch_size, 0, 2), dtype=np.float64)
+
+        sg = gal_bank.stamp_size
+        half_g = sg // 2
+        n_bank = int(gal_bank.stamps.shape[0])
+
+        bank_idx = self.rng.integers(0, n_bank, size=(batch_size, n_gal)).astype(xp.int64, copy=False)
+        gx = self.rng.integers(half_g + 4, w - half_g - 4, size=(batch_size, n_gal)).astype(xp.int64, copy=False)
+        gy = self.rng.integers(half_g + 4, h - half_g - 4, size=(batch_size, n_gal)).astype(xp.int64, copy=False)
+        scale = (
+            self.rng.uniform(0.5, 1.8, size=(batch_size, n_gal)).astype(dt, copy=False)
+            * dt(cfg.galaxy_flux_scale)
+        )
+
+        stamps = gal_bank.stamps[bank_idx].reshape(batch_size, n_gal, sg * sg)
+        stamps = stamps * scale[:, :, None]
+        pix_idx = (
+            batch_offsets[:, :, None]
+            + (gy[:, :, None] + dy[None, None, :]) * w
+            + (gx[:, :, None] + dx[None, None, :])
+        )
+        _scatter_add(xp, canvas_flat, pix_idx.ravel(), stamps.ravel())
+        coords_np = np.stack([to_numpy(gy), to_numpy(gx)], axis=-1).astype(np.float64)
+        return canvas_flat.reshape(batch_size, h, w), coords_np
+
+    def _render_stars_and_galaxies(self, batch_size: int) -> Any:
+        cfg = self.config
+        stars_2d, _, _ = self._render_stars_layer(batch_size, int(cfg.n_stars_per_image))
+        gal_2d, _ = self._render_galaxies_layer(batch_size, int(cfg.n_galaxies_per_image))
+        return stars_2d + gal_2d
 
     def _render_nebula_and_dust(self, batch_size: int) -> tuple[Any, Any]:
         xp = self.xp
@@ -558,3 +626,124 @@ class OnlineAstroPairGenerator:
         if return_noiseless:
             result["degraded_noiseless"] = _to_torch(noiseless_out, xp)
         return result
+
+    def generate_starsep_batch(
+        self,
+        batch_size: int,
+        *,
+        params: Mapping[str, Any] | None = None,
+        snr_range: tuple[float, float] = (12.0, 40.0),
+        n_stars_override: int | None = None,
+        n_galaxies_override: int | None = None,
+    ) -> dict[str, Any]:
+        """Generate reversible ``(input, starless, stars)`` pairs with ``ObsCU`` galaxy cores."""
+        xp = self.xp
+        dt = self.dt
+        cfg = self.config
+
+        p_xp, p_np = self._sample_params_xp(batch_size, params)
+        if params is None:
+            snr_lo, snr_hi = float(snr_range[0]), float(snr_range[1])
+            u_snr = (p_np["snr_db"] - 3.0) / 37.0
+            snr_mapped = snr_lo + np.clip(u_snr, 0.0, 1.0) * (snr_hi - snr_lo)
+            p_np["snr_db"] = snr_mapped
+            p_xp["snr_db"] = to_backend(snr_mapped, xp, dtype=dt)
+            if "seeing_fwhm_px" in p_np:
+                seeing_mapped = np.clip(1.2 + (p_np["seeing_fwhm_px"] - 1.2) * (1.8 / 5.0), 1.2, 3.0)
+                p_np["seeing_fwhm_px"] = seeing_mapped
+                p_xp["seeing_fwhm_px"] = to_backend(seeing_mapped, xp, dtype=dt)
+            for key in (
+                "defocus_waves",
+                "field_curvature_waves",
+                "tilt_x_waves",
+                "tilt_y_waves",
+                "astig_field_waves",
+                "coma_field_waves",
+                "trefoil_waves",
+                "spherical_waves",
+                "chrom_defocus_waves",
+            ):
+                if key in p_np:
+                    p_np[key] = p_np[key] * 0.40
+                    p_xp[key] = to_backend(p_np[key], xp, dtype=dt)
+            for key in ("guide_drift_px", "guide_pe_amp_px", "guide_jitter_px", "adc_shift_px"):
+                if key in p_np:
+                    p_np[key] = p_np[key] * 0.30
+                    p_xp[key] = to_backend(p_np[key], xp, dtype=dt)
+
+        n_stars = int(cfg.n_stars_per_image if n_stars_override is None else n_stars_override)
+        n_gal = int(cfg.n_galaxies_per_image if n_galaxies_override is None else n_galaxies_override)
+
+        stars_clean, star_coords, star_fluxes = self._render_stars_layer(
+            batch_size, n_stars, raw_base=0.45, soft_knee=28.0
+        )
+        if cfg.enable_halos and "halo_strength" in p_xp:
+            stars_clean = apply_bright_star_halos(
+                stars_clean,
+                p_xp["halo_strength"],
+                p_xp.get("halo_radius_px", dt(16.0)),
+                xp=xp,
+                dtype=cfg.dtype,
+            )
+
+        gal_clean, gal_coords = self._render_galaxies_layer(
+            batch_size,
+            n_gal,
+            bank=self.starsep_galaxy_bank,
+            gal_dy=self._sep_gal_dy,
+            gal_dx=self._sep_gal_dx,
+        )
+        nebula, transmission = self._render_nebula_and_dust(batch_size)
+        if self.patch_bank is not None:
+            self._param_seed_counter += 1
+            patches = self.patch_bank.sample_batch(
+                batch_size,
+                cfg.image_size,
+                seed=self._param_seed_counter,
+                xp=xp,
+                dtype=cfg.dtype,
+            )
+            use_patch = (
+                self.rng.uniform(0.0, 1.0, size=(batch_size, 1, 1)) < dt(cfg.clean_patch_mix_prob)
+            )
+            bg_struct = xp.where(use_patch, patches * dt(cfg.nebula_strength * 1.6), nebula)
+        else:
+            bg_struct = nebula
+
+        if self.wave_optics is not None:
+            corner_psfs = self.wave_optics.generate_corner_psfs(batch_size, p_xp, self.rng)
+        else:
+            corner_psfs = self._build_corner_psfs(batch_size, p_xp)
+
+        stars_conv = self._convolve_spatially_varying(stars_clean * transmission, corner_psfs)
+        galaxies_conv = self._convolve_spatially_varying(gal_clean * transmission, corner_psfs)
+        neb_conv = self._convolve_spatially_varying(bg_struct * transmission + dt(cfg.sky_pedestal), corner_psfs)
+
+        starless_conv = galaxies_conv + neb_conv
+        total_conv = stars_conv + starless_conv
+        total_noisy = self._apply_sensor_noise(total_conv, p_xp)
+        target_stars = stars_conv
+        target_starless = total_noisy - target_stars
+
+        sig_rms = xp.maximum(xp.std(total_conv, axis=(-2, -1), keepdims=True), dt(1e-5))
+        noise_est = sig_rms * (dt(10.0) ** (-p_xp["snr_db"][:, None, None] / dt(20.0)))
+        gt_star_mask = (stars_conv > xp.maximum(dt(0.002), dt(1.0) * noise_est)).astype(dt)
+        gt_galaxy_core_mask = (galaxies_conv > dt(0.004)).astype(dt)
+
+        def _expand_c(arr: Any) -> torch.Tensor:
+            out = arr[:, None, :, :] if cfg.channels == 1 else xp.repeat(arr[:, None, :, :], cfg.channels, axis=1)
+            return _to_torch(out, xp)
+
+        return {
+            "input": _expand_c(total_noisy),
+            "target_starless": _expand_c(target_starless),
+            "target_stars": _expand_c(target_stars),
+            "starless_noiseless": _expand_c(starless_conv),
+            "galaxies_noiseless": _expand_c(galaxies_conv),
+            "gt_star_mask": _to_torch(gt_star_mask[:, None, :, :], xp),
+            "gt_galaxy_core_mask": _to_torch(gt_galaxy_core_mask[:, None, :, :], xp),
+            "star_coords": star_coords,
+            "star_fluxes": star_fluxes,
+            "galaxy_coords": gal_coords,
+            "params": p_np,
+        }
