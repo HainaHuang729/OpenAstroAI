@@ -11,8 +11,11 @@ import torch
 
 from obscu._common import backend_name, get_array_module, resolve_dtype, to_backend, to_numpy
 
+from openastroai.optics import WaveOpticsPSFConfig, WaveOpticsPSFGenerator, apply_bright_star_halos
+
+from .clean_sources import ScientificPatchBank
 from .galaxies import ObsCUGalaxyBank
-from .priors import sample_degradation_params
+from .priors import sample_degradation_params, sample_optics_params
 
 
 def _resolve_compute_backend(backend: str) -> str:
@@ -78,7 +81,24 @@ def measure_psf_metrics(psf_2d: Any) -> dict[str, float]:
     ell = float(math.hypot(e1, e2))
     sigma_eq = math.sqrt(0.5 * denom)
     fwhm = 2.0 * math.sqrt(2.0 * math.log(2.0)) * sigma_eq
-    return {"fwhm_px": float(fwhm), "ellipticity": ell, "e1": float(e1), "e2": float(e2)}
+
+    # Half-maximum contour equivalent diameter & Half-Flux Diameter (HFD)
+    peak = float(np.max(w))
+    hm_area = float(np.sum(w >= 0.5 * peak)) if peak > 0.0 else 0.0
+    fwhm_hm = 2.0 * math.sqrt(hm_area / math.pi)
+    rr = np.sqrt(dx * dx + dy * dy).ravel()
+    order = np.argsort(rr)
+    cdf = np.cumsum(w.ravel()[order])
+    hfr_idx = int(np.searchsorted(cdf, 0.5))
+    hfd = 2.0 * float(rr[order[min(hfr_idx, len(rr) - 1)]])
+    return {
+        "fwhm_px": float(fwhm),
+        "fwhm_hm_px": float(fwhm_hm),
+        "hfd_px": float(hfd),
+        "ellipticity": ell,
+        "e1": float(e1),
+        "e2": float(e2),
+    }
 
 
 def measure_snr_db(clean_or_noiseless: Any, noisy: Any) -> float:
@@ -110,6 +130,14 @@ class AstroDegradationConfig:
     n_galaxies_per_image: int = 14
     psf_kernel_size: int = 33
     streak_taps: int = 5
+    psf_mode: str = "wave_optics"
+    pupil_grid_size: int = 64
+    pupil_oversampling: float = 1.6
+    n_wavelengths: int = 3
+    enable_halos: bool = False
+    enable_correlated_noise: bool = True
+    clean_patch_dir: str | None = None
+    clean_patch_mix_prob: float = 0.5
     backend: str = "auto"
     dtype: str = "float32"
     seed: int = 42
@@ -123,19 +151,50 @@ class AstroDegradationConfig:
 class OnlineAstroPairGenerator:
     """Vectorized GPU/CPU online generator of ``(clean, degraded)`` astrophotography pairs."""
 
-    def __init__(self, config: AstroDegradationConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: AstroDegradationConfig | None = None,
+        *,
+        patch_bank: ScientificPatchBank | None = None,
+    ) -> None:
         self.config = config or AstroDegradationConfig()
         cfg = self.config
         if cfg.psf_kernel_size % 2 == 0 or cfg.psf_kernel_size < 7:
             raise ValueError(f"psf_kernel_size must be odd >= 7, got {cfg.psf_kernel_size}")
         if cfg.channels not in (1, 3):
             raise ValueError(f"channels must be 1 or 3, got {cfg.channels}")
+        if cfg.psf_mode not in ("wave_optics", "analytic"):
+            raise ValueError(f"psf_mode must be 'wave_optics' or 'analytic', got {cfg.psf_mode!r}")
 
         self.resolved_backend = _resolve_compute_backend(cfg.backend)
         self.xp = get_array_module(self.resolved_backend)
         self.dt = resolve_dtype(cfg.dtype, self.xp)
+        self.c_dt = self.xp.complex64 if self.dt == self.xp.float32 else self.xp.complex128
         self.rng = _xp_rng(self.xp, cfg.seed)
         self._param_seed_counter = int(cfg.seed)
+        self._psf_buf_cache: dict[int, Any] = {}
+        self._canvas_cache: dict[int, Any] = {}
+
+        self.wave_optics = (
+            WaveOpticsPSFGenerator(
+                WaveOpticsPSFConfig(
+                    grid_size=cfg.pupil_grid_size,
+                    kernel_size=cfg.psf_kernel_size,
+                    oversampling=cfg.pupil_oversampling,
+                    n_wavelengths=cfg.n_wavelengths,
+                    backend=self.resolved_backend,
+                    dtype=cfg.dtype,
+                )
+            )
+            if cfg.psf_mode == "wave_optics"
+            else None
+        )
+        if patch_bank is not None:
+            self.patch_bank: ScientificPatchBank | None = patch_bank
+        elif cfg.clean_patch_dir is not None:
+            self.patch_bank = ScientificPatchBank.from_directory(cfg.clean_patch_dir)
+        else:
+            self.patch_bank = None
 
         xp = self.xp
         dt = self.dt
@@ -207,7 +266,10 @@ class OnlineAstroPairGenerator:
         dt = self.dt
         if params is None:
             self._param_seed_counter += 1
-            raw_np = sample_degradation_params(batch_size, seed=self._param_seed_counter, method="lhs")
+            if self.config.psf_mode == "wave_optics":
+                raw_np = sample_optics_params(batch_size, seed=self._param_seed_counter, method="lhs")
+            else:
+                raw_np = sample_degradation_params(batch_size, seed=self._param_seed_counter, method="lhs")
         else:
             raw_np = {
                 k: np.broadcast_to(np.asarray(to_numpy(v), dtype=np.float64), (batch_size,)).copy()
@@ -224,7 +286,12 @@ class OnlineAstroPairGenerator:
         n_stars = int(cfg.n_stars_per_image)
         n_gal = int(cfg.n_galaxies_per_image)
 
-        canvas_flat = xp.zeros((batch_size * h * w,), dtype=dt)
+        canvas_flat = self._canvas_cache.get(batch_size)
+        if canvas_flat is None:
+            canvas_flat = xp.zeros((batch_size * h * w,), dtype=dt)
+            self._canvas_cache[batch_size] = canvas_flat
+        else:
+            canvas_flat.fill(dt(0.0))
         batch_offsets = (xp.arange(batch_size, dtype=xp.int64) * (h * w))[:, None]
 
         # 1. Dense Milky-Way star field: power-law luminosity + HDR soft-knee core
@@ -281,7 +348,9 @@ class OnlineAstroPairGenerator:
         # Single complex IFFT yields two independent 2D fractional Brownian fields (real=nebula, imag=dust)
         re_n = self.rng.standard_normal((batch_size, h, w)).astype(dt, copy=False)
         im_n = self.rng.standard_normal((batch_size, h, w)).astype(dt, copy=False)
-        spec = (re_n + 1j * im_n) * self._neb_filter
+        spec = xp.empty((batch_size, h, w), dtype=self.c_dt)
+        spec.real = re_n * self._neb_filter
+        spec.imag = im_n * self._neb_filter
         spatial = xp.fft.ifft2(spec)
 
         neb_raw = spatial.real
@@ -355,7 +424,12 @@ class OnlineAstroPairGenerator:
         h1 = r + 1
 
         # Zero-pad corner PSFs directly into FFT-centered layout (index 0,0 is kernel center)
-        psf_buf = xp.zeros((b, 4, h, w), dtype=dt)
+        psf_buf = self._psf_buf_cache.get(b)
+        if psf_buf is None:
+            psf_buf = xp.zeros((b, 4, h, w), dtype=dt)
+            self._psf_buf_cache[b] = psf_buf
+        else:
+            psf_buf.fill(dt(0.0))
         psf_buf[:, :, :h1, :h1] = corner_psfs[:, :, r:, r:]
         psf_buf[:, :, :h1, -r:] = corner_psfs[:, :, r:, :r]
         psf_buf[:, :, -r:, :h1] = corner_psfs[:, :, :r, r:]
@@ -390,14 +464,26 @@ class OnlineAstroPairGenerator:
         mu_sig = xp.maximum(xp.mean(pos_sig, axis=(-2, -1), keepdims=True), dt(1e-5))
         gain = mu_sig / xp.maximum(shot_std * shot_std, dt(1e-12))
         lam = pos_sig * gain
-        # Fast vectorized CLT Poisson approximation when lam is large; exact Poisson when small
+        # Fast vectorized CLT Poisson approximation when lam is large; exact Poisson only if needed
         use_exact = xp.mean(lam, axis=(-2, -1), keepdims=True) < dt(500.0)
-        gauss_shot = xp.sqrt(lam) * self.rng.standard_normal((b, h, w)).astype(dt, copy=False)
-        exact_lam = xp.minimum(lam, dt(1e4))
-        exact_shot = self.rng.poisson(exact_lam).astype(dt, copy=False) - exact_lam
-        shot_noise = xp.where(use_exact, exact_shot, gauss_shot) / gain
+        if bool(xp.any(use_exact)):
+            gauss_shot = xp.sqrt(lam) * self.rng.standard_normal((b, h, w)).astype(dt, copy=False)
+            exact_lam = xp.minimum(lam, dt(1e4))
+            exact_shot = self.rng.poisson(exact_lam).astype(dt, copy=False) - exact_lam
+            shot_noise = xp.where(use_exact, exact_shot, gauss_shot) / gain
+        else:
+            shot_noise = (xp.sqrt(lam) * self.rng.standard_normal((b, h, w)).astype(dt, copy=False)) / gain
 
         read_noise = read_std * self.rng.standard_normal((b, h, w)).astype(dt, copy=False)
+        if self.config.enable_correlated_noise and "corr_noise_strength" in p:
+            corr_w = xp.clip(p["corr_noise_strength"], dt(0.0), dt(0.95))[:, None, None]
+            # Separable 3-tap drizzle/interpolation correlation kernel along Y and X
+            rn_y = dt(0.25) * xp.roll(read_noise, -1, axis=-2) + dt(0.5) * read_noise + dt(0.25) * xp.roll(read_noise, 1, axis=-2)
+            rn_corr = dt(0.25) * xp.roll(rn_y, -1, axis=-1) + dt(0.5) * rn_y + dt(0.25) * xp.roll(rn_y, 1, axis=-1)
+            rn_mix = (dt(1.0) - corr_w) * read_noise + corr_w * rn_corr
+            rn_std_now = xp.maximum(xp.std(rn_mix, axis=(-2, -1), keepdims=True), dt(1e-12))
+            read_noise = rn_mix * (read_std / rn_std_now)
+
         row_banding = band_std * self.rng.standard_normal((b, h, 1)).astype(dt, copy=False)
 
         return noiseless + shot_noise + read_noise + row_banding
@@ -418,10 +504,38 @@ class OnlineAstroPairGenerator:
         p_xp, p_np = self._sample_params_xp(batch_size, params)
 
         point_sources = self._render_stars_and_galaxies(batch_size)
-        nebula, transmission = self._render_nebula_and_dust(batch_size)
-        clean_2d = (point_sources + nebula) * transmission + dt(cfg.sky_pedestal)
+        if cfg.enable_halos and "halo_strength" in p_xp:
+            point_sources = apply_bright_star_halos(
+                point_sources,
+                p_xp["halo_strength"],
+                p_xp.get("halo_radius_px", dt(16.0)),
+                xp=xp,
+                dtype=cfg.dtype,
+            )
 
-        corner_psfs = self._build_corner_psfs(batch_size, p_xp)
+        nebula, transmission = self._render_nebula_and_dust(batch_size)
+        if self.patch_bank is not None:
+            self._param_seed_counter += 1
+            patches = self.patch_bank.sample_batch(
+                batch_size,
+                cfg.image_size,
+                seed=self._param_seed_counter,
+                xp=xp,
+                dtype=cfg.dtype,
+            )
+            use_patch = (
+                self.rng.uniform(0.0, 1.0, size=(batch_size, 1, 1)) < dt(cfg.clean_patch_mix_prob)
+            )
+            bg_struct = xp.where(use_patch, patches * dt(cfg.nebula_strength * 1.6), nebula)
+        else:
+            bg_struct = nebula
+
+        clean_2d = (point_sources + bg_struct) * transmission + dt(cfg.sky_pedestal)
+
+        if self.wave_optics is not None:
+            corner_psfs = self.wave_optics.generate_corner_psfs(batch_size, p_xp, self.rng)
+        else:
+            corner_psfs = self._build_corner_psfs(batch_size, p_xp)
         noiseless_2d = self._convolve_spatially_varying(clean_2d, corner_psfs)
         degraded_2d = self._apply_sensor_noise(noiseless_2d, p_xp)
 

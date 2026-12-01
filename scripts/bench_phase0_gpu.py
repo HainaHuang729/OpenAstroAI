@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RTX 4090 / GPU throughput benchmark for Phase 0 OnlineAstroPairGenerator."""
+"""RTX 4090 / GPU throughput benchmark for Phase 0 & 0.5 OnlineAstroPairGenerator."""
 
 from __future__ import annotations
 
@@ -22,18 +22,22 @@ def sync_all(backend: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Benchmark Phase 0 online astro pair throughput.")
+    parser = argparse.ArgumentParser(description="Benchmark Phase 0 / 0.5 online astro pair throughput.")
     parser.add_argument("--image-size", type=int, default=512)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--backend", type=str, default="auto")
     parser.add_argument("--channels", type=int, default=1)
+    parser.add_argument("--psf-mode", type=str, default="wave_optics", choices=("wave_optics", "analytic"))
+    parser.add_argument("--n-wavelengths", type=int, default=3)
     args = parser.parse_args()
 
     cfg = AstroDegradationConfig(
         image_size=args.image_size,
         channels=args.channels,
+        psf_mode=args.psf_mode,
+        n_wavelengths=args.n_wavelengths,
         backend=args.backend,
         dtype="float32",
         seed=42,
@@ -63,6 +67,8 @@ def main() -> None:
     report = {
         "device": gpu_name,
         "backend": gen.resolved_backend,
+        "psf_mode": args.psf_mode,
+        "n_wavelengths": args.n_wavelengths,
         "image_size": args.image_size,
         "channels": args.channels,
         "batch_size": args.batch_size,
