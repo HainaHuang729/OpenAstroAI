@@ -747,3 +747,310 @@ class OnlineAstroPairGenerator:
             "galaxy_coords": gal_coords,
             "params": p_np,
         }
+
+    def _build_isotropic_gaussian_psfs(self, fwhm_px: Any) -> Any:
+        xp = self.xp
+        dt = self.dt
+        fwhm = xp.maximum(to_backend(fwhm_px, xp, dtype=dt).reshape(-1, 1, 1), dt(0.5))
+        sigma = fwhm / dt(2.354820045)
+        kx = self._psf_kx[0, 0]
+        ky = self._psf_ky[0, 0]
+        psf = xp.exp(-dt(0.5) * (kx * kx + ky * ky) / (sigma * sigma))
+        return psf / xp.maximum(xp.sum(psf, axis=(-2, -1), keepdims=True), dt(1e-12))
+
+    def _convolve_isotropic(self, clean: Any, kernels_bkk: Any) -> Any:
+        xp = self.xp
+        dt = self.dt
+        b, k, _ = kernels_bkk.shape
+        _, h, w = clean.shape
+        r = k // 2
+        h1 = r + 1
+        k_buf = xp.zeros((b, h, w), dtype=dt)
+        k_buf[:, :h1, :h1] = kernels_bkk[:, r:, r:]
+        k_buf[:, :h1, -r:] = kernels_bkk[:, r:, :r]
+        k_buf[:, -r:, :h1] = kernels_bkk[:, :r, r:]
+        k_buf[:, -r:, -r:] = kernels_bkk[:, :r, :r]
+        clean_fft = xp.fft.rfft2(clean, axes=(-2, -1))
+        ker_fft = xp.fft.rfft2(k_buf, axes=(-2, -1))
+        return xp.fft.irfft2(clean_fft * ker_fft, s=(h, w), axes=(-2, -1))
+
+    def _build_radial_coma_corner_psfs(
+        self,
+        batch_size: int,
+        fwhm_np: np.ndarray,
+        ell_np: np.ndarray,
+        coma_np: np.ndarray,
+        *,
+        coherent_tilt: bool = False,
+    ) -> Any:
+        """Synthesize 4-corner off-axis coma + astigmatism ``(B, 4, K, K)`` PSFs."""
+        xp = self.xp
+        dt = self.dt
+        fwhm = to_backend(fwhm_np, xp, dtype=dt)[:, None, None, None]
+        ell = xp.clip(to_backend(ell_np, xp, dtype=dt), dt(0.0), dt(0.84))[:, None, None, None]
+        coma = to_backend(coma_np, xp, dtype=dt)[:, None, None, None]
+
+        oc_x = self.rng.uniform(-0.22, 0.22, size=(batch_size, 1)).astype(dt, copy=False)
+        oc_y = self.rng.uniform(-0.22, 0.22, size=(batch_size, 1)).astype(dt, copy=False)
+        cx, cy = self._corner_xy
+        dx_c = cx[None, :] - oc_x  # (B, 4)
+        dy_c = cy[None, :] - oc_y
+        phi = xp.arctan2(dy_c, dx_c)[:, :, None, None]
+        if coherent_tilt:
+            tilt_ang = self.rng.uniform(0.0, float(np.pi), size=(batch_size, 1, 1, 1)).astype(dt, copy=False)
+            theta = tilt_ang + dt(0.15) * xp.sin(phi)
+            r_c = xp.ones((batch_size, 4, 1, 1), dtype=dt)
+        else:
+            theta = phi
+            r_c = xp.sqrt(dx_c * dx_c + dy_c * dy_c)[:, :, None, None] / dt(1.41421356)
+
+        sigma = fwhm / dt(2.354820045)
+        sig_a = sigma * xp.sqrt(dt(1.0) + ell * r_c)
+        sig_b = sigma * xp.sqrt(xp.maximum(dt(1.0) - ell * r_c, dt(0.10)))
+
+        kx = self._psf_kx[:, :, 0]  # (1, 1, K, K)
+        ky = self._psf_ky[:, :, 0]
+        ca = xp.cos(theta)
+        sa = xp.sin(theta)
+        u = ca * kx + sa * ky
+        v = -sa * kx + ca * ky
+
+        core = xp.exp(-dt(0.5) * ((u / sig_a) ** 2 + (v / sig_b) ** 2))
+        u_c = u - dt(0.90) * sigma * coma * r_c
+        flare = xp.exp(
+            -dt(0.5) * ((u_c / (dt(1.45) * sigma)) ** 2 + (v / (dt(0.65) * sigma)) ** 2)
+        )
+        psf = core + (dt(0.40) * coma * r_c) * flare
+        return psf / xp.maximum(xp.sum(psf, axis=(-2, -1), keepdims=True), dt(1e-12))
+
+    def generate_deconv_batch(
+        self,
+        batch_size: int,
+        *,
+        params: Mapping[str, Any] | None = None,
+        snr_range: tuple[float, float] = (15.0, 40.0),
+        n_stars_override: int | None = None,
+        n_galaxies_override: int | None = None,
+        cond_override: tuple[float, float, float] | np.ndarray | torch.Tensor | None = None,
+        analytic_mix_prob: float = 0.5,
+        force_extreme_corners: bool = False,
+        nebula_scale: float | None = None,
+    ) -> dict[str, Any]:
+        """Generate spatially varying aberrated ``(input, target, cond_vec)`` Phase 3 deconvolution pairs."""
+        xp = self.xp
+        dt = self.dt
+        cfg = self.config
+
+        p_xp, p_np = self._sample_params_xp(batch_size, params)
+        if params is None:
+            snr_lo, snr_hi = float(snr_range[0]), float(snr_range[1])
+            u_snr = (p_np["snr_db"] - 3.0) / 37.0
+            snr_mapped = snr_lo + np.clip(u_snr, 0.0, 1.0) * (snr_hi - snr_lo)
+            p_np["snr_db"] = snr_mapped
+            p_xp["snr_db"] = to_backend(snr_mapped, xp, dtype=dt)
+
+            if self.wave_optics is not None and not force_extreme_corners:
+                if "seeing_fwhm_px" in p_np:
+                    p_np["seeing_fwhm_px"] = np.clip(1.0 + (p_np["seeing_fwhm_px"] - 1.2) * (2.0 / 5.0), 1.0, 3.0)
+                    p_xp["seeing_fwhm_px"] = to_backend(p_np["seeing_fwhm_px"], xp, dtype=dt)
+                for key in ("defocus_waves", "field_curvature_waves"):
+                    if key in p_np:
+                        p_np[key] = p_np[key] * 0.60
+                        p_xp[key] = to_backend(p_np[key], xp, dtype=dt)
+                for key in ("astig_field_waves", "coma_field_waves"):
+                    if key in p_np:
+                        p_np[key] = np.clip(p_np[key] * 1.4, 0.10, 0.55)
+                        p_xp[key] = to_backend(p_np[key], xp, dtype=dt)
+
+        if force_extreme_corners:
+            rng_ext = np.random.default_rng(self._param_seed_counter + 5000)
+            fwhm_ext = rng_ext.uniform(3.6, 5.2, size=batch_size)
+            ell_ext = rng_ext.uniform(0.68, 0.78, size=batch_size)
+            coma_ext = rng_ext.uniform(0.55, 0.90, size=batch_size)
+            corner_psfs = self._build_radial_coma_corner_psfs(
+                batch_size, fwhm_ext, ell_ext, coma_ext, coherent_tilt=True
+            )
+        elif self.wave_optics is not None:
+            psfs_wave = self.wave_optics.generate_corner_psfs(batch_size, p_xp, self.rng)
+            if analytic_mix_prob > 0.0:
+                self._param_seed_counter += 1
+                rng_mix = np.random.default_rng(self._param_seed_counter + 7000)
+                fwhm_mix = rng_mix.uniform(3.2, 5.8, size=batch_size)
+                ell_mix = rng_mix.uniform(0.30, 0.78, size=batch_size)
+                coma_mix = rng_mix.uniform(0.20, 0.95, size=batch_size)
+                psfs_radial = self._build_radial_coma_corner_psfs(
+                    batch_size, fwhm_mix, ell_mix, coma_mix, coherent_tilt=False
+                )
+                psfs_tilt = self._build_radial_coma_corner_psfs(
+                    batch_size, fwhm_mix, np.clip(ell_mix + 0.08, 0.35, 0.78), coma_mix, coherent_tilt=True
+                )
+                u_mix = to_backend(rng_mix.uniform(0.0, 1.0, size=(batch_size, 1, 1, 1)), xp, dtype=dt)
+                half_ana = dt(0.5 * analytic_mix_prob)
+                corner_psfs = xp.where(
+                    u_mix < half_ana,
+                    psfs_radial,
+                    xp.where(u_mix < dt(analytic_mix_prob), psfs_tilt, psfs_wave),
+                )
+            else:
+                corner_psfs = psfs_wave
+        else:
+            self._param_seed_counter += 1
+            rng_a = np.random.default_rng(self._param_seed_counter + 7500)
+            fwhm_a = rng_a.uniform(3.2, 5.8, size=batch_size)
+            ell_a = rng_a.uniform(0.25, 0.78, size=batch_size)
+            coma_a = rng_a.uniform(0.20, 0.95, size=batch_size)
+            corner_psfs = self._build_radial_coma_corner_psfs(
+                batch_size, fwhm_a, ell_a, coma_a, coherent_tilt=False
+            )
+
+        # Measure per-sample nominal isotropic reference FWHM from corner PSFs (sigma_w=4.5)
+        k2 = self._psf_kx[:, :, 0] ** 2 + self._psf_ky[:, :, 0] ** 2
+        w_gauss = xp.exp(-dt(0.5 / (4.5 * 4.5)) * k2)
+        pw = corner_psfs * w_gauss
+        pw_sum = xp.maximum(xp.sum(pw, axis=(-2, -1), keepdims=True), dt(1e-12))
+        cx = xp.sum(pw * self._psf_kx[:, :, 0], axis=(-2, -1), keepdims=True) / pw_sum
+        cy = xp.sum(pw * self._psf_ky[:, :, 0], axis=(-2, -1), keepdims=True) / pw_sum
+        dx = self._psf_kx[:, :, 0] - cx
+        dy = self._psf_ky[:, :, 0] - cy
+        r2_w = xp.sum(pw * (dx * dx + dy * dy), axis=(-2, -1)) / pw_sum[:, :, 0, 0]
+        sig_obs2 = dt(0.5) * r2_w
+        sig_w2 = dt(4.5 * 4.5)
+        var_true = (sig_obs2 * sig_w2) / xp.maximum(sig_w2 - sig_obs2, dt(0.05) * sig_w2)
+        fwhm_corners = dt(2.354820045) * xp.sqrt(xp.maximum(var_true, dt(1e-6)))
+        fwhm_iso = xp.clip(xp.mean(fwhm_corners, axis=1), dt(2.8), dt(5.6))
+        fwhm_sharp_star = xp.clip(dt(0.45) * fwhm_iso, dt(1.35), dt(2.05))
+
+        # Build 3-way slider conditioning (correct_strength, sharpen_stars, sharpen_nonstellar)
+        if cond_override is not None:
+            if isinstance(cond_override, torch.Tensor):
+                cond_np = cond_override.detach().cpu().numpy().astype(np.float32)
+            else:
+                cond_np = np.asarray(cond_override, dtype=np.float32)
+            if cond_np.ndim == 1:
+                cond_np = np.broadcast_to(cond_np[None, :], (batch_size, 3)).copy()
+        else:
+            cond_rng = np.random.default_rng(self._param_seed_counter + 9001)
+            cond_np = np.empty((batch_size, 3), dtype=np.float32)
+            for idx_b in range(batch_size):
+                u_mode = float(cond_rng.uniform(0.0, 1.0))
+                if u_mode < 0.10:
+                    cond_np[idx_b] = (1.0, 0.0, 0.0)
+                elif u_mode < 0.25:
+                    cond_np[idx_b] = (1.0, float(cond_rng.uniform(0.4, 1.0)), 0.0)
+                elif u_mode < 0.40:
+                    cond_np[idx_b] = (1.0, 0.0, float(cond_rng.uniform(0.4, 1.0)))
+                elif u_mode < 0.75:
+                    cond_np[idx_b] = (
+                        1.0,
+                        float(cond_rng.uniform(0.6, 1.0)),
+                        float(cond_rng.uniform(0.6, 1.0)),
+                    )
+                else:
+                    cond_np[idx_b] = (
+                        float(cond_rng.uniform(0.0, 1.0)),
+                        float(cond_rng.uniform(0.0, 1.0)),
+                        float(cond_rng.uniform(0.0, 1.0)),
+                    )
+
+        c_xp = to_backend(cond_np[:, 0], xp, dtype=dt)
+        s_star_xp = to_backend(cond_np[:, 1], xp, dtype=dt)
+        s_non_xp = to_backend(cond_np[:, 2], xp, dtype=dt)
+
+        n_stars = int(cfg.n_stars_per_image if n_stars_override is None else n_stars_override)
+        n_gal = int(cfg.n_galaxies_per_image if n_galaxies_override is None else n_galaxies_override)
+
+        stars_clean, star_coords, star_fluxes = self._render_stars_layer(
+            batch_size, n_stars, raw_base=0.45, soft_knee=28.0
+        )
+        gal_clean, gal_coords = self._render_galaxies_layer(
+            batch_size,
+            n_gal,
+            bank=self.starsep_galaxy_bank,
+            gal_dy=self._sep_gal_dy,
+            gal_dx=self._sep_gal_dx,
+        )
+        nebula, transmission = self._render_nebula_and_dust(batch_size)
+        if nebula_scale is None:
+            neb_rng = np.random.default_rng(self._param_seed_counter + 11001)
+            neb_w_np = np.where(neb_rng.uniform(0.0, 1.0, size=(batch_size, 1, 1)) < 0.35, 0.02, 1.0).astype(
+                np.float32
+            )
+            neb_w_xp = to_backend(neb_w_np, xp, dtype=dt)
+            is_wl_mask = neb_w_xp < dt(0.1)
+            if self.patch_bank is not None:
+                self._param_seed_counter += 1
+                patches = self.patch_bank.sample_batch(
+                    batch_size,
+                    cfg.image_size,
+                    seed=self._param_seed_counter,
+                    xp=xp,
+                    dtype=cfg.dtype,
+                )
+                use_patch = (
+                    self.rng.uniform(0.0, 1.0, size=(batch_size, 1, 1)) < dt(cfg.clean_patch_mix_prob)
+                ) & (~is_wl_mask)
+                bg_struct = xp.where(use_patch, patches * dt(cfg.nebula_strength * 1.6), nebula)
+            else:
+                bg_struct = nebula
+            bg_struct = bg_struct * neb_w_xp
+            transmission_eff = xp.where(is_wl_mask, dt(0.90) + dt(0.10) * transmission, transmission)
+        else:
+            neb_w = float(nebula_scale)
+            is_wl_flag = neb_w < 0.1
+            if self.patch_bank is not None and not is_wl_flag:
+                self._param_seed_counter += 1
+                patches = self.patch_bank.sample_batch(
+                    batch_size,
+                    cfg.image_size,
+                    seed=self._param_seed_counter,
+                    xp=xp,
+                    dtype=cfg.dtype,
+                )
+                use_patch = (
+                    self.rng.uniform(0.0, 1.0, size=(batch_size, 1, 1)) < dt(cfg.clean_patch_mix_prob)
+                )
+                bg_struct = xp.where(use_patch, patches * dt(cfg.nebula_strength * 1.6), nebula)
+            else:
+                bg_struct = nebula
+            bg_struct = bg_struct * dt(neb_w)
+            transmission_eff = (dt(0.90) + dt(0.10) * transmission) if is_wl_flag else transmission
+
+        stars_t = stars_clean * transmission_eff
+        gal_t = gal_clean * transmission_eff
+        neb_t = bg_struct * transmission_eff + dt(cfg.sky_pedestal)
+        nonstellar_clean = gal_t + neb_t
+
+        degraded_nl = self._convolve_spatially_varying(stars_t + nonstellar_clean, corner_psfs)
+        degraded_noisy = self._apply_sensor_noise(degraded_nl, p_xp)
+
+        fwhm_star = (dt(1.0) - s_star_xp) * fwhm_iso + s_star_xp * fwhm_sharp_star
+        stars_target = self._convolve_isotropic(stars_t, self._build_isotropic_gaussian_psfs(fwhm_star))
+        nonstellar_iso = self._convolve_isotropic(nonstellar_clean, self._build_isotropic_gaussian_psfs(fwhm_iso))
+        s_non_3d = s_non_xp[:, None, None]
+        nonstellar_target = (dt(1.0) - s_non_3d) * nonstellar_iso + s_non_3d * nonstellar_clean
+        deconv_full = stars_target + nonstellar_target
+        c_3d = c_xp[:, None, None]
+        target = (dt(1.0) - c_3d) * degraded_nl + c_3d * deconv_full
+
+        star_mask = (stars_target > dt(0.008)).astype(dt)
+        gal_mask = (gal_t > dt(0.004)).astype(dt)
+
+        def _expand_c(arr: Any) -> torch.Tensor:
+            out = arr[:, None, :, :] if cfg.channels == 1 else xp.repeat(arr[:, None, :, :], cfg.channels, axis=1)
+            return _to_torch(out, xp)
+
+        return {
+            "input": _expand_c(degraded_noisy),
+            "target": _expand_c(target),
+            "cond_vec": torch.from_numpy(cond_np),
+            "degraded_noiseless": _expand_c(degraded_nl),
+            "stars_target": _expand_c(stars_target),
+            "galaxies_clean": _expand_c(gal_t),
+            "nebula_clean": _expand_c(neb_t),
+            "star_mask": _to_torch(star_mask[:, None, :, :], xp),
+            "gal_mask": _to_torch(gal_mask[:, None, :, :], xp),
+            "star_coords": star_coords,
+            "star_fluxes": star_fluxes,
+            "galaxy_coords": gal_coords,
+            "params": p_np,
+        }

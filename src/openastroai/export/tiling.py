@@ -8,8 +8,19 @@ from typing import Callable
 import numpy as np
 
 
-def _make_blend_window(tile_size: int, overlap: int) -> np.ndarray:
+def _make_blend_window(tile_size: int, overlap: int, guard_margin: int = 0) -> np.ndarray:
     """Create a 2D raised-cosine taper window summing smoothly across overlapping tiles."""
+    if guard_margin > 0:
+        if 2 * guard_margin >= overlap:
+            raise ValueError(f"2 * guard_margin ({2 * guard_margin}) must be < overlap ({overlap})")
+        eff = overlap - 2 * guard_margin
+        ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(1, eff + 1, dtype=np.float32) / (eff + 1)))
+        win1d = np.ones(tile_size, dtype=np.float32)
+        win1d[:guard_margin] = 0.0
+        win1d[-guard_margin:] = 0.0
+        win1d[guard_margin : overlap - guard_margin] = ramp
+        win1d[tile_size - overlap + guard_margin : tile_size - guard_margin] = ramp[::-1]
+        return np.outer(win1d, win1d).astype(np.float32)
     if overlap <= 0:
         return np.ones((tile_size, tile_size), dtype=np.float32)
     ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(1, overlap + 1, dtype=np.float32) / (overlap + 1)))
@@ -28,13 +39,17 @@ class TiledDenoiser:
         *,
         tile_size: int = 512,
         overlap: int = 32,
+        guard_margin: int = 0,
     ) -> None:
         if overlap < 0 or overlap >= tile_size // 2:
             raise ValueError(f"overlap ({overlap}) must be in [0, tile_size // 2)")
+        if guard_margin < 0 or (guard_margin > 0 and 2 * guard_margin >= overlap):
+            raise ValueError(f"guard_margin ({guard_margin}) must satisfy 0 <= 2 * guard_margin < overlap ({overlap})")
         self.tile_fn = tile_fn
         self.tile_size = int(tile_size)
         self.overlap = int(overlap)
-        self._window = _make_blend_window(self.tile_size, self.overlap)[None, None, :, :]
+        self.guard_margin = int(guard_margin)
+        self._window = _make_blend_window(self.tile_size, self.overlap, self.guard_margin)[None, None, :, :]
 
     def _tile_starts(self, length: int) -> list[int]:
         ts = self.tile_size
@@ -55,10 +70,11 @@ class TiledDenoiser:
 
         _, c, h, w = arr.shape
         ts = self.tile_size
-        pad_h = max(0, ts - h)
-        pad_w = max(0, ts - w)
-        if pad_h > 0 or pad_w > 0:
-            work = np.pad(arr, ((0, 0), (0, 0), (0, pad_h), (0, pad_w)), mode="reflect")
+        guard = self.guard_margin
+        pad_h = max(0, ts - (h + 2 * guard))
+        pad_w = max(0, ts - (w + 2 * guard))
+        if guard > 0 or pad_h > 0 or pad_w > 0:
+            work = np.pad(arr, ((0, 0), (0, 0), (guard, guard + pad_h), (guard, guard + pad_w)), mode="reflect")
         else:
             work = arr
         _, _, wh, ww = work.shape
@@ -78,7 +94,7 @@ class TiledDenoiser:
                 wsum[:, :, y0 : y0 + ts, x0 : x0 + ts] += win
 
         out = acc / np.maximum(wsum, 1e-8)
-        out = out[:, :, :h, :w]
+        out = out[:, :, guard : guard + h, guard : guard + w]
         return out[0] if squeeze_batch else out
 
 
