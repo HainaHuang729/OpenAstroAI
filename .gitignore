@@ -11,4 +11,6 @@ build/
 *.mlpackage/
 checkpoints/
 reports/
+data/
+dist/
 .DS_Store

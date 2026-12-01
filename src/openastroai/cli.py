@@ -29,6 +29,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_den.add_argument("--device", default="auto", type=str)
     p_den.add_argument("--strength", type=float, default=1.0)
     p_den.add_argument("--detail", type=float, default=0.5)
+    p_den.add_argument("--normalize", default="auto", choices=("auto", "none"))
     p_den.add_argument("--tile-size", type=int, default=None)
     p_den.add_argument("--overlap", type=int, default=None)
 
@@ -40,6 +41,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sep.add_argument("--model", required=True, type=str, help="Path to .mlpackage, .onnx, or .pt model")
     p_sep.add_argument("--backend", default="auto", choices=("auto", "pytorch", "onnx", "coreml"))
     p_sep.add_argument("--device", default="auto", type=str)
+    p_sep.add_argument("--normalize", default="auto", choices=("auto", "none"))
     p_sep.add_argument("--tile-size", type=int, default=None)
     p_sep.add_argument("--overlap", type=int, default=None)
 
@@ -54,6 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--sharpen-stars", type=float, default=0.85)
     p_dec.add_argument("--sharpen-nonstellar", type=float, default=0.65)
     p_dec.add_argument("--correct-only", action="store_true")
+    p_dec.add_argument("--normalize", default="auto", choices=("auto", "none"))
     p_dec.add_argument("--tile-size", type=int, default=None)
     p_dec.add_argument("--overlap", type=int, default=None)
     p_dec.add_argument("--guard-margin", type=int, default=None)
@@ -95,6 +98,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_path=args.output,
             tile_size=args.tile_size,
             overlap=args.overlap,
+            normalize=args.normalize,
         )
         print(json.dumps({"command": "denoise", "input": args.input, "output": args.output, "backend": pipe.get_runner("denoise").backend}, indent=2))
         return 0
@@ -107,6 +111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stars_path=args.stars,
             tile_size=args.tile_size,
             overlap=args.overlap,
+            normalize=args.normalize,
         )
         print(json.dumps({"command": "starsep", "input": args.input, "starless": args.starless, "stars": args.stars, "backend": pipe.get_runner("starsep").backend}, indent=2))
         return 0
@@ -123,6 +128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tile_size=args.tile_size,
             overlap=args.overlap,
             guard_margin=args.guard_margin,
+            normalize=args.normalize,
         )
         print(json.dumps({"command": "deconv", "input": args.input, "output": args.output, "backend": pipe.get_runner("deconv").backend}, indent=2))
         return 0

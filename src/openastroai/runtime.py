@@ -14,7 +14,13 @@ import torch
 from .export.manifest import _CANONICAL_FILES
 from .export.onnx_export import TASK_SPECS, load_model_from_checkpoint, wrap_for_export
 from .export.tiling import TiledDenoiser, TiledStarSeparator
-from .io import AstroImage, load_astro_image, save_astro_image
+from .io import (
+    AstroImage,
+    denormalize_linear_astro,
+    load_astro_image,
+    normalize_linear_astro,
+    save_astro_image,
+)
 from .io.fits_io import _format_history_cards
 
 
@@ -207,8 +213,13 @@ class AstroModelRunner:
         overlap: int | None = None,
         guard_margin: int | None = None,
         batch_size: int = 1,
+        normalize: str = "none",
     ) -> np.ndarray | dict[str, np.ndarray]:
         """Process a 2D ``(H, W)`` or 3D ``(C, H, W)`` linear float32 image with overlap tiling."""
+        norm_mode = normalize.lower()
+        if norm_mode not in ("auto", "none"):
+            raise ValueError(f"Unsupported normalize mode {normalize!r}; expected 'auto' or 'none'")
+
         arr = np.asarray(image, dtype=np.float32)
         was_2d = arr.ndim == 2
         if was_2d:
@@ -217,6 +228,12 @@ class AstroModelRunner:
             arr_chw = arr
         else:
             raise ValueError(f"Expected 2D (H, W) or 3D (C, H, W) image, got shape {arr.shape}")
+
+        if norm_mode == "auto":
+            work_chw, norm_params = normalize_linear_astro(arr_chw)
+        else:
+            work_chw = arr_chw
+            norm_params = None
 
         ts, ov, gm = self.resolve_tiling(
             tile_size=tile_size,
@@ -230,22 +247,26 @@ class AstroModelRunner:
         if self.task == "starsep":
             sep = TiledStarSeparator(_tile_fn, tile_size=ts, overlap=ov, batch_size=batch_size)
             starless_channels: list[np.ndarray] = []
-            stars_channels: list[np.ndarray] = []
-            for ch in range(arr_chw.shape[0]):
-                res = sep.run_separate(arr_chw[ch : ch + 1])
+            for ch in range(work_chw.shape[0]):
+                res = sep.run_separate(work_chw[ch : ch + 1])
                 starless_channels.append(res["starless"][0])
-                stars_channels.append(res["stars"][0])
-            starless = np.stack(starless_channels, axis=0).astype(np.float32, copy=False)
-            stars = np.stack(stars_channels, axis=0).astype(np.float32, copy=False)
+            starless_work = np.stack(starless_channels, axis=0).astype(np.float32, copy=False)
+            if norm_params is not None:
+                starless = denormalize_linear_astro(starless_work, norm_params)
+            else:
+                starless = starless_work
+            stars = (arr_chw - starless).astype(np.float32, copy=False)
             if was_2d:
                 return {"starless": starless[0], "stars": stars[0]}
             return {"starless": starless, "stars": stars}
 
         tiler = TiledDenoiser(_tile_fn, tile_size=ts, overlap=ov, guard_margin=gm)
         out_channels: list[np.ndarray] = []
-        for ch in range(arr_chw.shape[0]):
-            out_channels.append(tiler.run(arr_chw[ch : ch + 1])[0])
+        for ch in range(work_chw.shape[0]):
+            out_channels.append(tiler.run(work_chw[ch : ch + 1])[0])
         restored = np.stack(out_channels, axis=0).astype(np.float32, copy=False)
+        if norm_params is not None:
+            restored = denormalize_linear_astro(restored, norm_params)
         return restored[0] if was_2d else restored
 
 
@@ -365,6 +386,7 @@ class AstroPipeline:
         tile_size: int | None = None,
         overlap: int | None = None,
         guard_margin: int | None = None,
+        normalize: str = "auto",
     ) -> np.ndarray | AstroImage:
         """Run Denoise restoration and optionally write FITS/TIFF/NPY output."""
         arr, template = self._unpack_input(image_or_path)
@@ -375,9 +397,10 @@ class AstroPipeline:
             tile_size=tile_size,
             overlap=overlap,
             guard_margin=guard_margin,
+            normalize=normalize,
         )
         assert isinstance(out_arr, np.ndarray)
-        hist = f"OpenAstroAI Denoise ({runner.backend}) strength={strength:.3f} detail={detail_preserve:.3f}"
+        hist = f"OpenAstroAI Denoise ({runner.backend}) strength={strength:.3f} detail={detail_preserve:.3f} norm={normalize}"
         result = self._repack_output(out_arr, template, hist)
         if output_path is not None:
             save_astro_image(output_path, result, history=None if template is not None else [hist])
@@ -392,6 +415,7 @@ class AstroPipeline:
         tile_size: int | None = None,
         overlap: int | None = None,
         batch_size: int = 1,
+        normalize: str = "auto",
     ) -> dict[str, Any]:
         """Separate stars and starless background with exact float32 reversibility."""
         arr, template = self._unpack_input(image_or_path)
@@ -402,10 +426,11 @@ class AstroPipeline:
             overlap=overlap,
             guard_margin=0,
             batch_size=batch_size,
+            normalize=normalize,
         )
         assert isinstance(out_dict, dict)
-        hist_sl = f"OpenAstroAI StarSep starless ({runner.backend})"
-        hist_st = f"OpenAstroAI StarSep stars ({runner.backend})"
+        hist_sl = f"OpenAstroAI StarSep starless ({runner.backend}) norm={normalize}"
+        hist_st = f"OpenAstroAI StarSep stars ({runner.backend}) norm={normalize}"
         res_sl = self._repack_output(out_dict["starless"], template, hist_sl)
         res_st = self._repack_output(out_dict["stars"], template, hist_st)
         if starless_path is not None:
@@ -426,6 +451,7 @@ class AstroPipeline:
         tile_size: int | None = None,
         overlap: int | None = None,
         guard_margin: int | None = None,
+        normalize: str = "auto",
     ) -> np.ndarray | AstroImage:
         """Run spatially adaptive PSF Deconv with decoupled aberration/star/nonstellar controls."""
         arr, template = self._unpack_input(image_or_path)
@@ -438,11 +464,12 @@ class AstroPipeline:
             tile_size=tile_size,
             overlap=overlap,
             guard_margin=guard_margin,
+            normalize=normalize,
         )
         assert isinstance(out_arr, np.ndarray)
         hist = (
             f"OpenAstroAI Deconv ({runner.backend}) correct={correct_strength:.3f} "
-            f"stars={s_star:.3f} nonstellar={s_non:.3f}"
+            f"stars={s_star:.3f} nonstellar={s_non:.3f} norm={normalize}"
         )
         result = self._repack_output(out_arr, template, hist)
         if output_path is not None:
@@ -461,6 +488,7 @@ class AstroPipeline:
         output_path: str | Path | None = None,
         starless_path: str | Path | None = None,
         stars_path: str | Path | None = None,
+        normalize: str = "auto",
     ) -> dict[str, Any]:
         """Run chained linear-domain astro workflow (Deconv -> Denoise -> optional StarSep)."""
         current: Any = image_or_path
@@ -468,14 +496,16 @@ class AstroPipeline:
             current = load_astro_image(image_or_path)
 
         if do_deconv:
-            current = self.deconv(current, **(deconv_params or {}))
+            kw = {"normalize": normalize, **(deconv_params or {})}
+            current = self.deconv(current, **kw)
         if do_denoise:
-            current = self.denoise(current, **(denoise_params or {}))
+            kw = {"normalize": normalize, **(denoise_params or {})}
+            current = self.denoise(current, **kw)
         if output_path is not None:
             save_astro_image(output_path, current)
 
         out: dict[str, Any] = {"image": current}
         if do_starsep:
-            sep = self.starsep(current, starless_path=starless_path, stars_path=stars_path)
+            sep = self.starsep(current, starless_path=starless_path, stars_path=stars_path, normalize=normalize)
             out.update(sep)
         return out
