@@ -9,5 +9,6 @@ build/
 *.pt
 *.onnx
 *.mlpackage/
+checkpoints/
 reports/
 .DS_Store
