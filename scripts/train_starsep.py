@@ -40,6 +40,7 @@ def main() -> None:
     parser.add_argument("--w-gal-protect", type=float, default=3.0)
     parser.add_argument("--w-wst", type=float, default=0.25)
     parser.add_argument("--w-bright-complete", type=float, default=0.0)
+    parser.add_argument("--w-undershoot", type=float, default=0.0)
     parser.add_argument("--v11-augment", action="store_true")
     parser.add_argument("--output", type=str, default="checkpoints/starsep_nafnet_phase2.pt")
     parser.add_argument("--report", type=str, default="reports/phase2_starsep_train.json")
@@ -66,6 +67,7 @@ def main() -> None:
         w_gal_protect=args.w_gal_protect,
         w_wst=args.w_wst,
         w_bright_complete=args.w_bright_complete,
+        w_undershoot=args.w_undershoot,
     ).to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -149,7 +151,8 @@ def main() -> None:
             print(
                 f"[step {step:5d}/{args.steps}] loss={avg_loss:.4f} "
                 f"(sl={loss_parts['loss_starless']:.4f}, st={loss_parts['loss_stars']:.4f}, "
-                f"mask={loss_parts['loss_mask']:.4f}, gal={loss_parts['loss_gal_protect']:.4f}) "
+                f"mask={loss_parts['loss_mask']:.4f}, gal={loss_parts['loss_gal_protect']:.4f}, "
+                f"under={loss_parts['loss_undershoot']:.4f}) "
                 f"lr={scheduler.get_last_lr()[0]:.2e} elapsed={dt_elapsed:.1f}s",
                 flush=True,
             )
@@ -194,6 +197,18 @@ def main() -> None:
                     out_path,
                 )
                 print(f"  -> saved best checkpoint to {out_path}", flush=True)
+
+    last_path = out_path.with_name(f"{out_path.stem}_last.pt")
+    torch.save(
+        {
+            "config": cfg_model.__dict__,
+            "model_state_dict": ema_model.state_dict(),
+            "metrics": history[-1] if history else best_metrics,
+            "step": args.steps,
+        },
+        last_path,
+    )
+    print(f"  -> saved last EMA checkpoint to {last_path}", flush=True)
 
     summary = {
         "n_params": n_params,

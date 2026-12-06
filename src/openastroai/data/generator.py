@@ -693,7 +693,7 @@ class OnlineAstroPairGenerator:
             if "seeing_fwhm_px" in p_np:
                 seeing_base = np.clip(1.2 + (p_np["seeing_fwhm_px"] - 1.2) * ((3.0 - 1.2) / 5.0), 1.2, 3.0)
                 if v11_hard_np is not None:
-                    seeing_hard = v11_rng.uniform(0.9, 4.5, size=(batch_size,))  # type: ignore[union-attr]
+                    seeing_hard = v11_rng.uniform(0.85, 4.5, size=(batch_size,))  # type: ignore[union-attr]
                     seeing_mapped = np.where(v11_hard_np, seeing_hard, seeing_base)
                 else:
                     seeing_mapped = seeing_base
@@ -751,7 +751,9 @@ class OnlineAstroPairGenerator:
                 xp=xp,
                 dtype=cfg.dtype,
             )
-            stars_clean = xp.where(hard_mask_xp > dt(0.5), stars_with_halos, stars_clean)
+            halo_sel_np = v11_hard_np & (v11_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.25)
+            halo_mask_xp = to_backend(halo_sel_np.astype(np.float32)[:, None, None], xp, dtype=dt)
+            stars_clean = xp.where(halo_mask_xp > dt(0.5), stars_with_halos, stars_clean)
 
             low_c_sel = v11_hard_np & (v11_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.25)
             contrast_np = np.where(
@@ -796,6 +798,27 @@ class OnlineAstroPairGenerator:
             bg_struct = nebula
         if contrast_xp is not None:
             bg_struct = bg_struct * contrast_xp
+        mw_floor_xp = dt(0.0)
+        if v11_rng is not None and v11_hard_np is not None:
+            mw_sel = v11_hard_np & (v11_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.65)
+            if np.any(mw_sel):
+                h_i = w_i = int(cfg.image_size)
+                yy_c, xx_c = np.mgrid[0:h_i, 0:w_i].astype(np.float32)
+                ny = (yy_c / max(float(h_i - 1), 1.0)) * 2.0 - 1.0
+                nx = (xx_c / max(float(w_i - 1), 1.0)) * 2.0 - 1.0
+                mw_cloud_np = np.zeros((batch_size, h_i, w_i), dtype=np.float32)
+                for idx_b in range(batch_size):
+                    if not mw_sel[idx_b]:
+                        continue
+                    cy0 = float(v11_rng.uniform(-0.45, 0.45))  # type: ignore[union-attr]
+                    cx0 = float(v11_rng.uniform(-0.45, 0.45))  # type: ignore[union-attr]
+                    sy0 = float(v11_rng.uniform(0.45, 0.95))  # type: ignore[union-attr]
+                    sx0 = float(v11_rng.uniform(0.45, 0.95))  # type: ignore[union-attr]
+                    amp_c = float(v11_rng.uniform(0.08, 0.36))  # type: ignore[union-attr]
+                    cloud = np.exp(-0.5 * (((ny - cy0) / sy0) ** 2 + ((nx - cx0) / sx0) ** 2))
+                    grad_c = float(v11_rng.uniform(-0.04, 0.04)) * nx + float(v11_rng.uniform(-0.04, 0.04)) * ny  # type: ignore[union-attr]
+                    mw_cloud_np[idx_b] = np.clip(amp_c * (0.35 + 0.65 * cloud) + grad_c, 0.06, 0.36)
+                mw_floor_xp = to_backend(mw_cloud_np, xp, dtype=dt)
 
         if self.wave_optics is not None:
             corner_psfs = self.wave_optics.generate_corner_psfs(batch_size, p_xp, self.rng)
@@ -814,7 +837,7 @@ class OnlineAstroPairGenerator:
 
         stars_conv = self._convolve_spatially_varying(stars_clean * transmission, corner_psfs)
         galaxies_conv = self._convolve_spatially_varying(gal_clean * transmission, corner_psfs)
-        neb_conv = self._convolve_spatially_varying(bg_struct * transmission + ped_xp, corner_psfs)
+        neb_conv = self._convolve_spatially_varying(bg_struct * transmission + ped_xp + mw_floor_xp, corner_psfs)
 
         starless_conv = galaxies_conv + neb_conv
         total_conv = stars_conv + starless_conv
@@ -829,9 +852,21 @@ class OnlineAstroPairGenerator:
         )
         target_stars = stars_conv
         target_starless = total_noisy - target_stars
+        if v11_rng is not None and v11_hard_np is not None:
+            sat_sel_np = v11_hard_np & (v11_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.25)
+            if np.any(sat_sel_np):
+                clip_lvls = np.where(
+                    sat_sel_np,
+                    v11_rng.uniform(0.85, 1.35, size=(batch_size,)),
+                    1e6,
+                ).astype(np.float32)[:, None, None]
+                clip_xp = to_backend(clip_lvls, xp, dtype=dt)
+                total_noisy = xp.minimum(total_noisy, clip_xp)
+                target_starless = xp.minimum(target_starless, total_noisy)
+                target_stars = total_noisy - target_starless
 
         noise_est = sig_rms_ref * (dt(10.0) ** (-p_xp["snr_db"][:, None, None] / dt(20.0)))
-        gt_star_mask = (stars_conv > xp.maximum(dt(0.002), dt(1.0) * noise_est)).astype(dt)
+        gt_star_mask = (target_stars > xp.maximum(dt(0.002), dt(1.0) * noise_est)).astype(dt)
         gt_galaxy_core_mask = (galaxies_conv > dt(0.004)).astype(dt)
 
         def _expand_c(arr: Any) -> torch.Tensor:

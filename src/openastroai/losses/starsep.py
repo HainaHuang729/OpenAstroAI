@@ -24,6 +24,7 @@ class StarSepCompositeLoss(nn.Module):
         w_gal_protect: float = 3.0,
         w_wst: float = 0.25,
         w_bright_complete: float = 0.0,
+        w_undershoot: float = 0.0,
     ) -> None:
         super().__init__()
         self.asinh_scale = float(asinh_scale)
@@ -33,6 +34,7 @@ class StarSepCompositeLoss(nn.Module):
         self.w_gal_protect = float(w_gal_protect)
         self.w_wst = float(w_wst)
         self.w_bright_complete = float(w_bright_complete)
+        self.w_undershoot = float(w_undershoot)
 
         self.wst = WaveletScattering2D(j_max=3, l_angles=4, eps=1e-12)
         triu_idx = torch.triu_indices(3, 3, offset=1)
@@ -140,6 +142,36 @@ class StarSepCompositeLoss(nn.Module):
             total = total + self.w_bright_complete * loss_bright
             loss_bright_val = float(loss_bright.detach().item())
 
+        loss_under_val = 0.0
+        if self.w_undershoot > 0.0:
+            m_ring = F.max_pool2d(m_star, kernel_size=11, stride=1, padding=5)
+            under_sl = F.relu((y_tsl - y_sl) - 0.02)
+            under_lin = F.relu((t_sl - starless) - 0.006)
+            st_peak = F.max_pool2d(t_st.abs(), kernel_size=9, stride=1, padding=4)
+            bright_gate = torch.clamp((st_peak - 0.03) / 0.12, 0.15, 1.0)
+            w_u = (
+                m_ring
+                * bright_gate
+                * (1.0 + 3.0 * torch.clamp(st_peak / 0.20, 0.0, 4.0))
+                * (1.0 + 3.0 * torch.clamp(t_sl / 0.10, 0.0, 3.0))
+            )
+            denom_u = w_u.sum() + 1e-4
+            loss_u = (w_u * (under_sl + 2.0 * (under_sl ** 2) + 3.0 * under_lin)).sum() / denom_u
+            if x_cand is not None:
+                under_cand = F.relu((y_tsl - y_cand) - 0.02)
+                loss_u = (
+                    loss_u
+                    + 0.8 * (w_u * (under_cand + 2.0 * (under_cand ** 2))).sum() / denom_u
+                    + 1.0 * (m_ring * F.relu(-x_cand.float())).mean()
+                )
+            loss_u = (
+                loss_u
+                + 2.0 * F.max_pool2d(m_ring * under_sl, kernel_size=15, stride=8, padding=7).mean()
+                + 2.0 * (m_ring * F.relu(-starless)).mean()
+            )
+            total = total + self.w_undershoot * loss_u
+            loss_under_val = float(loss_u.detach().item())
+
         metrics = {
             "loss_total": float(total.detach().item()),
             "loss_starless": float(loss_starless.detach().item()),
@@ -148,5 +180,6 @@ class StarSepCompositeLoss(nn.Module):
             "loss_gal_protect": float(loss_gal_protect.detach().item()),
             "loss_wst": float(loss_wst.detach().item()),
             "loss_bright_complete": loss_bright_val,
+            "loss_undershoot": loss_under_val,
         }
         return total, metrics

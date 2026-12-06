@@ -243,12 +243,17 @@ class AstroModelRunner:
             work_chw, norm_params = normalize_linear_astro(arr_chw)
             if self.task == "deconv":
                 min_dyn_snr = float(np.min(norm_params.dynamic_snr))
+                is_stretched = bool(self.last_domain_check is not None and self.last_domain_check.is_likely_stretched)
+                base_c = list(self.spec["default_cond"]) if cond is None else [float(v) for v in cond]
+                c_val, s_star, s_non = base_c[0], base_c[1], base_c[2]
                 if min_dyn_snr < 15.0:
-                    base_c = list(self.spec["default_cond"]) if cond is None else [float(v) for v in cond]
-                    c_val, s_star, s_non = base_c[0], base_c[1], base_c[2]
                     damp = float(np.clip((min_dyn_snr - 4.0) / 11.0, 0.0, 1.0))
+                    if is_stretched:
+                        damp = min(damp, 0.45)
                     c_eff = c_val * float(np.clip(min_dyn_snr / 6.0, 0.25, 1.0)) if min_dyn_snr < 6.0 else c_val
                     eff_cond = (c_eff, s_star * damp, s_non * damp)
+                elif is_stretched:
+                    eff_cond = (c_val, s_star * 0.45, s_non * 0.45)
         else:
             self.last_domain_check = None
             work_chw = arr_chw
@@ -272,6 +277,15 @@ class AstroModelRunner:
             starless_work = np.stack(starless_channels, axis=0).astype(np.float32, copy=False)
             if norm_params is not None:
                 starless = denormalize_linear_astro(starless_work, norm_params)
+                for idx in range(starless.shape[0]):
+                    ch_in = arr_chw[idx]
+                    finite = np.isfinite(ch_in)
+                    if np.any(finite):
+                        min_in = float(np.min(ch_in[finite]))
+                        if min_in >= 0.0:
+                            sig_i = float(norm_params.sky_sigma_in[idx])
+                            floor_val = np.float32(max(0.0, min_in - 2.0 * sig_i))
+                            starless[idx] = np.maximum(starless[idx], floor_val)
             else:
                 starless = starless_work
             stars = (arr_chw - starless).astype(np.float32, copy=False)
@@ -286,7 +300,8 @@ class AstroModelRunner:
         restored = np.stack(out_channels, axis=0).astype(np.float32, copy=False)
         if norm_params is not None:
             restored = denormalize_linear_astro(restored, norm_params)
-            if self.task == "deconv" and float(np.min(norm_params.dynamic_snr)) < 15.0:
+            is_stretched = bool(self.last_domain_check is not None and self.last_domain_check.is_likely_stretched)
+            if self.task == "deconv" and (float(np.min(norm_params.dynamic_snr)) < 15.0 or is_stretched):
                 for idx in range(restored.shape[0]):
                     ch_in = arr_chw[idx]
                     finite = np.isfinite(ch_in)

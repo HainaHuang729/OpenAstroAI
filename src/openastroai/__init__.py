@@ -50,7 +50,7 @@ from .models import (
 from .optics import WaveOpticsPSFConfig, WaveOpticsPSFGenerator
 from .runtime import AstroModelRunner, AstroPipeline
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "__version__",

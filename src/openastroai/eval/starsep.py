@@ -254,6 +254,9 @@ def evaluate_starsep_dense_halo_stress_test(
     p999_outs: list[float] = []
     bright_removals: list[float] = []
     star_l1_residuals: list[float] = []
+    dark_hole_pcts: list[float] = []
+    undershoot_p999s: list[float] = []
+    neg_starless_pcts: list[float] = []
 
     for _ in range(n_batches):
         batch = generator.generate_starsep_batch(
@@ -289,6 +292,15 @@ def evaluate_starsep_dense_halo_stress_test(
                 bright_removals.append(removed_frac * 100.0)
                 star_l1_residuals.append(float(np.mean(res_err)))
 
+            star_pix = t_st_np[i] > 0.05
+            if np.any(star_pix):
+                under = np.maximum(t_sl_np[i][star_pix] - p_sl_np[i][star_pix], 0.0)
+                dark_hole_pcts.append(float(np.mean((t_sl_np[i][star_pix] - p_sl_np[i][star_pix]) > 0.025)) * 100.0)
+                undershoot_p999s.append(float(np.percentile(under, 99.9)))
+            nonneg_ref = t_sl_np[i] >= 0.0
+            if np.any(nonneg_ref):
+                neg_starless_pcts.append(float(np.mean(p_sl_np[i][nonneg_ref] < 0.0)) * 100.0)
+
     mean_p999_in = float(np.mean(p999_ins)) if p999_ins else 0.0
     mean_p999_out = float(np.mean(p999_outs)) if p999_outs else 0.0
     drop_pct = ((mean_p999_in - mean_p999_out) / max(mean_p999_in, 1e-6)) * 100.0
@@ -299,4 +311,7 @@ def evaluate_starsep_dense_halo_stress_test(
         "dense_p999_drop_pct": round(drop_pct, 2),
         "dense_bright_halo_removal_pct": round(float(np.median(bright_removals)) if bright_removals else 0.0, 2),
         "dense_bright_residual_l1": round(float(np.mean(star_l1_residuals)) if star_l1_residuals else 0.0, 5),
+        "dense_dark_hole_pct": round(float(np.mean(dark_hole_pcts)) if dark_hole_pcts else 0.0, 3),
+        "dense_p999_undershoot": round(float(np.mean(undershoot_p999s)) if undershoot_p999s else 0.0, 5),
+        "dense_neg_starless_pct": round(float(np.mean(neg_starless_pcts)) if neg_starless_pcts else 0.0, 4),
     }
