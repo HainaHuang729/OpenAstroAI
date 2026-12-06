@@ -12,6 +12,18 @@ import numpy as np
 
 
 @dataclass(frozen=True)
+class DomainCheckResult:
+    """Heuristic check indicating whether input data matches unstretched 16/32-bit linear FITS flux."""
+
+    is_likely_stretched: bool
+    is_quantized_8bit: bool
+    median_to_peak_ratio: float
+    dynamic_snr: float
+    unique_value_count: int
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class LinearNormParams:
     """Exact affine normalization parameters mapping real linear ADU <-> model training scale."""
 
@@ -19,6 +31,7 @@ class LinearNormParams:
     scale: np.ndarray
     target_pedestal: float = 0.05
     sky_sigma_in: np.ndarray = field(default_factory=lambda: np.zeros(1, dtype=np.float64))
+    dynamic_snr: np.ndarray = field(default_factory=lambda: np.full(1, 100.0, dtype=np.float64))
 
 
 def _clipped_stats(arr: np.ndarray, *, n_iter: int = 3, sigma_clip: float = 3.0) -> tuple[float, float]:
@@ -79,12 +92,75 @@ def estimate_sky_stats(
     return _clipped_stats(arr, n_iter=n_iter, sigma_clip=sigma_clip)
 
 
+def detect_input_domain(image: np.ndarray) -> DomainCheckResult:
+    """Diagnose whether an astro array looks pre-stretched, 8-bit quantized, or low-SNR."""
+    arr = np.asarray(image, dtype=np.float64)
+    if arr.ndim == 2:
+        frame = arr
+    elif arr.ndim == 3:
+        frame = arr[0] if arr.shape[0] == 1 else np.mean(arr, axis=0)
+    else:
+        raise ValueError(f"Expected 2D (H, W) or 3D (C, H, W) image, got shape {arr.shape}")
+
+    finite_mask = np.isfinite(frame)
+    finite_vals = frame[finite_mask]
+    if finite_vals.size == 0:
+        return DomainCheckResult(
+            is_likely_stretched=False,
+            is_quantized_8bit=False,
+            median_to_peak_ratio=0.0,
+            dynamic_snr=0.0,
+            unique_value_count=0,
+            warnings=("Input contains no finite pixels.",),
+        )
+
+    bg, sig = estimate_sky_stats(frame)
+    p01, p50, p995, p999 = np.percentile(finite_vals, [1.0, 50.0, 99.5, 99.9])
+    dynamic_snr = float(max(float(p995) - bg, 0.0) / max(sig, 1e-9))
+    span = max(float(p999) - float(p01), 1e-6)
+    median_to_peak_ratio = float((float(p50) - float(p01)) / span)
+    bg_frac = float((bg - float(p01)) / span)
+
+    stride = max(1, finite_vals.size // 65536)
+    sample = finite_vals[::stride][:65536]
+    unique_count = int(np.unique(sample).size)
+    is_quantized_8bit = bool(finite_vals.size >= 4096 and unique_count <= 256)
+    is_likely_stretched = bool(
+        (median_to_peak_ratio > 0.15)
+        or (bg_frac > 0.12 and float(p999) <= 1.05 and float(p01) >= -0.05)
+    )
+
+    warn_list: list[str] = []
+    if is_quantized_8bit:
+        warn_list.append(
+            f"Input appears 8-bit quantized ({unique_count} unique levels in sample); OpenAstroAI expects 16/32-bit linear flux."
+        )
+    if is_likely_stretched:
+        warn_list.append(
+            f"Input appears pre-stretched/non-linear (median_to_peak={median_to_peak_ratio:.3f}, bg_frac={bg_frac:.3f}); "
+            "results degrade vs unstretched linear FITS."
+        )
+    if dynamic_snr < 12.0:
+        warn_list.append(
+            f"Low dynamic SNR detected ({dynamic_snr:.1f} < 12.0); applying conservative noise and sharpening guardrails."
+        )
+
+    return DomainCheckResult(
+        is_likely_stretched=is_likely_stretched,
+        is_quantized_8bit=is_quantized_8bit,
+        median_to_peak_ratio=round(median_to_peak_ratio, 6),
+        dynamic_snr=round(dynamic_snr, 3),
+        unique_value_count=unique_count,
+        warnings=tuple(warn_list),
+    )
+
+
 def normalize_linear_astro(
     image: np.ndarray,
     *,
     target_pedestal: float = 0.05,
     target_p995: float = 1.0,
-    max_sky_sigma: float = 0.03,
+    max_sky_sigma: float = 0.015,
 ) -> tuple[np.ndarray, LinearNormParams]:
     """Map an arbitrary-unit linear ``(H, W)`` or ``(C, H, W)`` astro array into OpenAstroAI training units."""
     arr = np.asarray(image, dtype=np.float64)
@@ -101,6 +177,7 @@ def normalize_linear_astro(
     bgs = np.empty((c,), dtype=np.float64)
     scales = np.empty((c,), dtype=np.float64)
     sigmas = np.empty((c,), dtype=np.float64)
+    dyn_snrs = np.empty((c,), dtype=np.float64)
 
     for idx in range(c):
         ch = arr_chw[idx]
@@ -119,12 +196,14 @@ def normalize_linear_astro(
         bgs[idx] = bg
         scales[idx] = sc
         sigmas[idx] = sigma
+        dyn_snrs[idx] = max(p995, 0.0) / max(sigma, 1e-9)
 
     params = LinearNormParams(
         background=bgs,
         scale=scales,
         target_pedestal=float(target_pedestal),
         sky_sigma_in=sigmas,
+        dynamic_snr=dyn_snrs,
     )
     return (out[0] if was_2d else out), params
 

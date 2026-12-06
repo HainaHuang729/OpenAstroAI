@@ -28,7 +28,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_den.add_argument("--backend", default="auto", choices=("auto", "pytorch", "onnx", "coreml"))
     p_den.add_argument("--device", default="auto", type=str)
     p_den.add_argument("--strength", type=float, default=1.0)
-    p_den.add_argument("--detail", type=float, default=0.5)
+    p_den.add_argument("--detail", type=float, default=0.65)
     p_den.add_argument("--normalize", default="auto", choices=("auto", "none"))
     p_den.add_argument("--tile-size", type=int, default=None)
     p_den.add_argument("--overlap", type=int, default=None)
@@ -100,7 +100,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             overlap=args.overlap,
             normalize=args.normalize,
         )
-        print(json.dumps({"command": "denoise", "input": args.input, "output": args.output, "backend": pipe.get_runner("denoise").backend}, indent=2))
+        runner = pipe.get_runner("denoise")
+        payload: dict[str, Any] = {"command": "denoise", "input": args.input, "output": args.output, "backend": runner.backend}
+        if runner.last_domain_check is not None and runner.last_domain_check.warnings:
+            payload["warnings"] = list(runner.last_domain_check.warnings)
+        print(json.dumps(payload, indent=2))
         return 0
 
     if args.command == "starsep":
@@ -113,7 +117,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             overlap=args.overlap,
             normalize=args.normalize,
         )
-        print(json.dumps({"command": "starsep", "input": args.input, "starless": args.starless, "stars": args.stars, "backend": pipe.get_runner("starsep").backend}, indent=2))
+        runner = pipe.get_runner("starsep")
+        payload = {"command": "starsep", "input": args.input, "starless": args.starless, "stars": args.stars, "backend": runner.backend}
+        if runner.last_domain_check is not None and runner.last_domain_check.warnings:
+            payload["warnings"] = list(runner.last_domain_check.warnings)
+        print(json.dumps(payload, indent=2))
         return 0
 
     if args.command == "deconv":
@@ -130,7 +138,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             guard_margin=args.guard_margin,
             normalize=args.normalize,
         )
-        print(json.dumps({"command": "deconv", "input": args.input, "output": args.output, "backend": pipe.get_runner("deconv").backend}, indent=2))
+        runner = pipe.get_runner("deconv")
+        payload = {"command": "deconv", "input": args.input, "output": args.output, "backend": runner.backend}
+        if runner.last_domain_check is not None and runner.last_domain_check.warnings:
+            payload["warnings"] = list(runner.last_domain_check.warnings)
+        print(json.dumps(payload, indent=2))
         return 0
 
     if args.command == "export":

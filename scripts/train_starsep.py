@@ -39,6 +39,8 @@ def main() -> None:
     parser.add_argument("--w-mask", type=float, default=0.5)
     parser.add_argument("--w-gal-protect", type=float, default=3.0)
     parser.add_argument("--w-wst", type=float, default=0.25)
+    parser.add_argument("--w-bright-complete", type=float, default=0.0)
+    parser.add_argument("--v11-augment", action="store_true")
     parser.add_argument("--output", type=str, default="checkpoints/starsep_nafnet_phase2.pt")
     parser.add_argument("--report", type=str, default="reports/phase2_starsep_train.json")
     parser.add_argument("--resume", type=str, default=None)
@@ -63,6 +65,7 @@ def main() -> None:
         w_mask=args.w_mask,
         w_gal_protect=args.w_gal_protect,
         w_wst=args.w_wst,
+        w_bright_complete=args.w_bright_complete,
     ).to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -115,7 +118,9 @@ def main() -> None:
 
     for step in range(1, args.steps + 1):
         model.train()
-        batch = train_gen.generate_starsep_batch(args.batch_size, snr_range=(12.0, 40.0))
+        batch = train_gen.generate_starsep_batch(
+            args.batch_size, snr_range=(12.0, 40.0), v11_augment=args.v11_augment
+        )
         inp = batch["input"].to(device, non_blocking=True)
         t_sl = batch["target_starless"].to(device, non_blocking=True)
         t_st = batch["target_stars"].to(device, non_blocking=True)

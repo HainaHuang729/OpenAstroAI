@@ -7,6 +7,7 @@ import importlib.util
 from pathlib import Path
 import sys
 from typing import Any, Sequence
+import warnings
 
 import numpy as np
 import torch
@@ -16,7 +17,9 @@ from .export.onnx_export import TASK_SPECS, load_model_from_checkpoint, wrap_for
 from .export.tiling import TiledDenoiser, TiledStarSeparator
 from .io import (
     AstroImage,
+    DomainCheckResult,
     denormalize_linear_astro,
+    detect_input_domain,
     load_astro_image,
     normalize_linear_astro,
     save_astro_image,
@@ -88,6 +91,7 @@ class AstroModelRunner:
         self.device_pref = device
         self.compute_units = compute_units
         self.static_tile_size: int | None = None
+        self.last_domain_check: DomainCheckResult | None = None
 
         self._torch_wrapper: torch.nn.Module | None = None
         self._torch_device: torch.device | None = None
@@ -214,6 +218,7 @@ class AstroModelRunner:
         guard_margin: int | None = None,
         batch_size: int = 1,
         normalize: str = "none",
+        warn_domain: bool = True,
     ) -> np.ndarray | dict[str, np.ndarray]:
         """Process a 2D ``(H, W)`` or 3D ``(C, H, W)`` linear float32 image with overlap tiling."""
         norm_mode = normalize.lower()
@@ -229,9 +234,23 @@ class AstroModelRunner:
         else:
             raise ValueError(f"Expected 2D (H, W) or 3D (C, H, W) image, got shape {arr.shape}")
 
+        eff_cond = cond
         if norm_mode == "auto":
+            self.last_domain_check = detect_input_domain(arr_chw)
+            if warn_domain and self.last_domain_check.warnings:
+                for msg in self.last_domain_check.warnings:
+                    warnings.warn(msg, UserWarning, stacklevel=2)
             work_chw, norm_params = normalize_linear_astro(arr_chw)
+            if self.task == "deconv":
+                min_dyn_snr = float(np.min(norm_params.dynamic_snr))
+                if min_dyn_snr < 15.0:
+                    base_c = list(self.spec["default_cond"]) if cond is None else [float(v) for v in cond]
+                    c_val, s_star, s_non = base_c[0], base_c[1], base_c[2]
+                    damp = float(np.clip((min_dyn_snr - 4.0) / 11.0, 0.0, 1.0))
+                    c_eff = c_val * float(np.clip(min_dyn_snr / 6.0, 0.25, 1.0)) if min_dyn_snr < 6.0 else c_val
+                    eff_cond = (c_eff, s_star * damp, s_non * damp)
         else:
+            self.last_domain_check = None
             work_chw = arr_chw
             norm_params = None
 
@@ -242,7 +261,7 @@ class AstroModelRunner:
         )
 
         def _tile_fn(tile: np.ndarray) -> np.ndarray:
-            return self.run_tile(tile, cond=cond)
+            return self.run_tile(tile, cond=eff_cond)
 
         if self.task == "starsep":
             sep = TiledStarSeparator(_tile_fn, tile_size=ts, overlap=ov, batch_size=batch_size)
@@ -267,6 +286,17 @@ class AstroModelRunner:
         restored = np.stack(out_channels, axis=0).astype(np.float32, copy=False)
         if norm_params is not None:
             restored = denormalize_linear_astro(restored, norm_params)
+            if self.task == "deconv" and float(np.min(norm_params.dynamic_snr)) < 15.0:
+                for idx in range(restored.shape[0]):
+                    ch_in = arr_chw[idx]
+                    finite = np.isfinite(ch_in)
+                    max_in = float(np.max(ch_in[finite])) if np.any(finite) else 0.0
+                    min_in = float(np.min(ch_in[finite])) if np.any(finite) else 0.0
+                    bg_i = float(norm_params.background[idx])
+                    sig_i = float(norm_params.sky_sigma_in[idx])
+                    hi_cap = max_in + 0.25 * max(max_in - bg_i, 0.0)
+                    lo_cap = min_in - 3.0 * sig_i
+                    restored[idx] = np.clip(restored[idx], lo_cap, hi_cap)
         return restored[0] if was_2d else restored
 
 
@@ -381,7 +411,7 @@ class AstroPipeline:
         image_or_path: np.ndarray | AstroImage | str | Path,
         *,
         strength: float = 1.0,
-        detail_preserve: float = 0.5,
+        detail_preserve: float = 0.65,
         output_path: str | Path | None = None,
         tile_size: int | None = None,
         overlap: int | None = None,

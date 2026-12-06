@@ -235,3 +235,68 @@ def benchmark_60mp_seamless_tiling(
         "seam_median_abs_err": float(f"{(np.median(seam_errs) if seam_errs else 0.0):.3e}"),
         "seam_max_abs_err": float(f"{(np.max(seam_maxs) if seam_maxs else 0.0):.3e}"),
     }
+
+
+@torch.no_grad()
+def evaluate_starsep_dense_halo_stress_test(
+    sep_fn: Callable[[torch.Tensor], dict[str, torch.Tensor]],
+    generator: Any,
+    *,
+    n_batches: int = 4,
+    batch_size: int = 4,
+    seed: int = 4500,
+) -> dict[str, float]:
+    """Stress test StarSep on dense Milky Way starfields and bright-star halos."""
+    generator._param_seed_counter = int(seed)
+    generator.rng = _xp_rng(generator.xp, int(seed))
+
+    p999_ins: list[float] = []
+    p999_outs: list[float] = []
+    bright_removals: list[float] = []
+    star_l1_residuals: list[float] = []
+
+    for _ in range(n_batches):
+        batch = generator.generate_starsep_batch(
+            batch_size,
+            snr_range=(12.0, 35.0),
+            v11_augment=True,
+        )
+        inp = batch["input"]
+        t_sl = batch["target_starless"]
+        t_st = batch["target_stars"]
+        gal_nl = batch["galaxies_noiseless"]
+
+        out = sep_fn(inp)
+        p_sl = out["starless"].float()
+
+        inp_np = inp[:, 0].detach().cpu().numpy()
+        p_sl_np = p_sl[:, 0].detach().cpu().numpy()
+        t_sl_np = t_sl[:, 0].detach().cpu().numpy()
+        t_st_np = t_st[:, 0].detach().cpu().numpy()
+        gal_np = gal_nl[:, 0].detach().cpu().numpy()
+
+        for i in range(batch_size):
+            p999_in = float(np.percentile(inp_np[i], 99.9))
+            p999_out = float(np.percentile(p_sl_np[i], 99.9))
+            p999_ins.append(p999_in)
+            p999_outs.append(p999_out)
+
+            bright_mask = (t_st_np[i] > 0.25) & (gal_np[i] < 0.02)
+            if np.any(bright_mask):
+                res_err = np.abs(p_sl_np[i][bright_mask] - t_sl_np[i][bright_mask])
+                ref_mag = np.maximum(t_st_np[i][bright_mask], 1e-4)
+                removed_frac = 1.0 - float(np.median(res_err / ref_mag))
+                bright_removals.append(removed_frac * 100.0)
+                star_l1_residuals.append(float(np.mean(res_err)))
+
+    mean_p999_in = float(np.mean(p999_ins)) if p999_ins else 0.0
+    mean_p999_out = float(np.mean(p999_outs)) if p999_outs else 0.0
+    drop_pct = ((mean_p999_in - mean_p999_out) / max(mean_p999_in, 1e-6)) * 100.0
+    return {
+        "n_dense_scenes": int(n_batches * batch_size),
+        "dense_p999_in": round(mean_p999_in, 4),
+        "dense_p999_starless": round(mean_p999_out, 4),
+        "dense_p999_drop_pct": round(drop_pct, 2),
+        "dense_bright_halo_removal_pct": round(float(np.median(bright_removals)) if bright_removals else 0.0, 2),
+        "dense_bright_residual_l1": round(float(np.mean(star_l1_residuals)) if star_l1_residuals else 0.0, 5),
+    }

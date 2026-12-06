@@ -20,8 +20,10 @@ from .export import (
 )
 from .io import (
     AstroImage,
+    DomainCheckResult,
     LinearNormParams,
     denormalize_linear_astro,
+    detect_input_domain,
     estimate_sky_stats,
     load_astro_image,
     normalize_linear_astro,
@@ -48,7 +50,7 @@ from .models import (
 from .optics import WaveOpticsPSFConfig, WaveOpticsPSFGenerator
 from .runtime import AstroModelRunner, AstroPipeline
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "__version__",
@@ -69,6 +71,7 @@ __all__ = [
     "WaveOpticsPSFConfig",
     "WaveOpticsPSFGenerator",
     "AstroDegradationConfig",
+    "DomainCheckResult",
     "LinearNormParams",
     "OnlineAstroPairGenerator",
     "ScientificPatchBank",
@@ -77,6 +80,7 @@ __all__ = [
     "benchmark_60mp_seamless_tiling",
     "build_release_manifest",
     "denormalize_linear_astro",
+    "detect_input_domain",
     "estimate_sky_stats",
     "evaluate_corner_coma_stress_test",
     "evaluate_deconv_suite",

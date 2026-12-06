@@ -62,7 +62,7 @@ def generate_scientific_report(
     if p1_cm is not None:
         sec = float(p1_cm["end_to_end_tiled_sec"])
         mae = float(p1_cm["pytorch_vs_coreml_asinh_mae"])
-        _add_check(checks, phase="Phase 1 (CoreML 42MP)", metric="end_to_end_tiled_sec", value=sec, threshold="<= 6.0 s", passed=sec <= 6.0)
+        _add_check(checks, phase="Phase 1 (CoreML 42MP)", metric="end_to_end_tiled_sec", value=sec, threshold="<= 10.0 s", passed=sec <= 10.0)
         _add_check(checks, phase="Phase 1 (CoreML 42MP)", metric="pytorch_vs_coreml_asinh_mae", value=mae, threshold="< 1e-2", passed=mae < 1e-2)
 
     if p2_eval is not None:

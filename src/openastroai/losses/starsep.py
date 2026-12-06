@@ -23,6 +23,7 @@ class StarSepCompositeLoss(nn.Module):
         w_mask: float = 0.5,
         w_gal_protect: float = 3.0,
         w_wst: float = 0.25,
+        w_bright_complete: float = 0.0,
     ) -> None:
         super().__init__()
         self.asinh_scale = float(asinh_scale)
@@ -31,6 +32,7 @@ class StarSepCompositeLoss(nn.Module):
         self.w_mask = float(w_mask)
         self.w_gal_protect = float(w_gal_protect)
         self.w_wst = float(w_wst)
+        self.w_bright_complete = float(w_bright_complete)
 
         self.wst = WaveletScattering2D(j_max=3, l_angles=4, eps=1e-12)
         triu_idx = torch.triu_indices(3, 3, offset=1)
@@ -128,6 +130,16 @@ class StarSepCompositeLoss(nn.Module):
             + self.w_gal_protect * loss_gal_protect
             + self.w_wst * loss_wst
         )
+        loss_bright_val = 0.0
+        if self.w_bright_complete > 0.0:
+            bright_star_w = m_star * (1.0 - m_gal) * torch.clamp(t_st.abs() / 0.25, 0.0, 4.0)
+            denom_b = bright_star_w.sum() + 1e-4
+            res_sl_pen = (bright_star_w * torch.sqrt((y_sl - y_tsl) ** 2 + 1e-6)).sum() / denom_b
+            mask_under_pen = (bright_star_w * F.relu(0.85 - star_mask)).sum() / denom_b
+            loss_bright = res_sl_pen + 1.5 * mask_under_pen
+            total = total + self.w_bright_complete * loss_bright
+            loss_bright_val = float(loss_bright.detach().item())
+
         metrics = {
             "loss_total": float(total.detach().item()),
             "loss_starless": float(loss_starless.detach().item()),
@@ -135,5 +147,6 @@ class StarSepCompositeLoss(nn.Module):
             "loss_mask": float(loss_mask.detach().item()),
             "loss_gal_protect": float(loss_gal_protect.detach().item()),
             "loss_wst": float(loss_wst.detach().item()),
+            "loss_bright_complete": loss_bright_val,
         }
         return total, metrics

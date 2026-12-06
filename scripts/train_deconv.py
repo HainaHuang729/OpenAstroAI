@@ -34,6 +34,8 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument("--eval-every", type=int, default=1000)
     parser.add_argument("--log-every", type=int, default=250)
+    parser.add_argument("--w-low-snr-quiet", type=float, default=0.0)
+    parser.add_argument("--v11-augment", action="store_true")
     parser.add_argument("--output", type=str, default="checkpoints/deconv_nafnet_phase3.pt")
     parser.add_argument("--report", type=str, default="reports/phase3_deconv_train.json")
     parser.add_argument("--resume", type=str, default=None)
@@ -51,7 +53,9 @@ def main() -> None:
         model.load_state_dict(ckpt["model_state_dict"])
         ema_model.load_state_dict(ckpt["model_state_dict"])
 
-    criterion = DeconvCompositeLoss(asinh_scale=cfg_model.asinh_scale).to(device)
+    criterion = DeconvCompositeLoss(
+        asinh_scale=cfg_model.asinh_scale, w_low_snr_quiet=args.w_low_snr_quiet
+    ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(args.steps, 1), eta_min=1e-5)
 
@@ -102,7 +106,12 @@ def main() -> None:
 
     for step in range(1, args.steps + 1):
         model.train()
-        batch = train_gen.generate_deconv_batch(args.batch_size, snr_range=(15.0, 40.0), analytic_mix_prob=0.5)
+        batch = train_gen.generate_deconv_batch(
+            args.batch_size,
+            snr_range=(5.0, 40.0) if args.v11_augment else (15.0, 40.0),
+            analytic_mix_prob=0.5,
+            v11_augment=args.v11_augment,
+        )
         inp = batch["input"].to(device, non_blocking=True)
         tgt = batch["target"].to(device, non_blocking=True)
         cond = batch["cond_vec"].to(device, non_blocking=True)

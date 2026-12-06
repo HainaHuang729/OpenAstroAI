@@ -509,7 +509,13 @@ class OnlineAstroPairGenerator:
         summed_fft = xp.sum(weighted_fft * psf_fft, axis=1)  # (B, H, W//2+1)
         return xp.fft.irfft2(summed_fft, s=(h, w), axes=(-2, -1))
 
-    def _apply_sensor_noise(self, noiseless: Any, p: Mapping[str, Any]) -> Any:
+    def _apply_sensor_noise(
+        self,
+        noiseless: Any,
+        p: Mapping[str, Any],
+        *,
+        sig_rms_override: Any | None = None,
+    ) -> Any:
         xp = self.xp
         dt = self.dt
         b, h, w = noiseless.shape
@@ -518,7 +524,10 @@ class OnlineAstroPairGenerator:
         read_frac = p["read_noise_frac"][:, None, None]
         band_frac = p["banding_frac"][:, None, None]
 
-        sig_rms = xp.maximum(xp.std(noiseless, axis=(-2, -1), keepdims=True), dt(1e-5))
+        if sig_rms_override is not None:
+            sig_rms = xp.maximum(sig_rms_override, dt(1e-5))
+        else:
+            sig_rms = xp.maximum(xp.std(noiseless, axis=(-2, -1), keepdims=True), dt(1e-5))
         target_noise_std = sig_rms * (dt(10.0) ** (-snr_db / dt(20.0)))
 
         shot_frac = xp.sqrt(xp.maximum(dt(1.0) - read_frac * read_frac - band_frac * band_frac, dt(0.1)))
@@ -529,7 +538,8 @@ class OnlineAstroPairGenerator:
 
         # Calibrated Poisson shot noise (exact Poisson for low-photon counts, CLT normal for large lambda)
         pos_sig = xp.maximum(noiseless, dt(1e-6))
-        mu_sig = xp.maximum(xp.mean(pos_sig, axis=(-2, -1), keepdims=True), dt(1e-5))
+        mu_source = xp.minimum(pos_sig, dt(2.0)) if sig_rms_override is not None else pos_sig
+        mu_sig = xp.maximum(xp.mean(mu_source, axis=(-2, -1), keepdims=True), dt(1e-5))
         gain = mu_sig / xp.maximum(shot_std * shot_std, dt(1e-12))
         lam = pos_sig * gain
         # Fast vectorized CLT Poisson approximation when lam is large; exact Poisson only if needed
@@ -563,6 +573,7 @@ class OnlineAstroPairGenerator:
         params: Mapping[str, Any] | None = None,
         return_psf: bool = False,
         return_noiseless: bool = False,
+        v11_augment: bool = False,
     ) -> dict[str, Any]:
         """Generate a batch of ``(clean, degraded)`` PyTorch tensors on GPU (via DLPack) or CPU."""
         xp = self.xp
@@ -570,8 +581,27 @@ class OnlineAstroPairGenerator:
         cfg = self.config
 
         p_xp, p_np = self._sample_params_xp(batch_size, params)
+        v11_rng = np.random.default_rng(self._param_seed_counter + 3101) if v11_augment else None
+        v11_pinpoint_np = (
+            (v11_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.40) if v11_rng is not None else None
+        )
+        if v11_pinpoint_np is not None and "seeing_fwhm_px" in p_np:
+            sharp_seeing = v11_rng.uniform(0.95, 2.0, size=(batch_size,))  # type: ignore[union-attr]
+            p_np["seeing_fwhm_px"] = np.where(v11_pinpoint_np, sharp_seeing, p_np["seeing_fwhm_px"])
+            p_xp["seeing_fwhm_px"] = to_backend(p_np["seeing_fwhm_px"], xp, dtype=dt)
 
         point_sources = self._render_stars_and_galaxies(batch_size)
+        if v11_pinpoint_np is not None:
+            # Add faint sharp pinpoint stars so high-detail denoising preserves 1-2px stellar cores
+            stars_pin, _, _ = self._render_stars_layer(
+                batch_size,
+                max(32, int(cfg.n_stars_per_image // 2)),
+                raw_base=0.14,
+                soft_knee=4.0,
+            )
+            pin_mask = to_backend(v11_pinpoint_np.astype(np.float32)[:, None, None], xp, dtype=dt)
+            point_sources = point_sources + stars_pin * pin_mask
+
         if cfg.enable_halos and "halo_strength" in p_xp:
             point_sources = apply_bright_star_halos(
                 point_sources,
@@ -582,6 +612,15 @@ class OnlineAstroPairGenerator:
             )
 
         nebula, transmission = self._render_nebula_and_dust(batch_size)
+        if v11_pinpoint_np is not None:
+            dust_boost_np = np.where(
+                v11_pinpoint_np,
+                v11_rng.uniform(1.15, 1.85, size=(batch_size,)),  # type: ignore[union-attr]
+                1.0,
+            ).astype(np.float32)
+            dust_boost_xp = to_backend(dust_boost_np[:, None, None], xp, dtype=dt)
+            transmission = transmission ** dust_boost_xp
+
         if self.patch_bank is not None:
             self._param_seed_counter += 1
             patches = self.patch_bank.sample_batch(
@@ -635,6 +674,7 @@ class OnlineAstroPairGenerator:
         snr_range: tuple[float, float] = (12.0, 40.0),
         n_stars_override: int | None = None,
         n_galaxies_override: int | None = None,
+        v11_augment: bool = False,
     ) -> dict[str, Any]:
         """Generate reversible ``(input, starless, stars)`` pairs with ``ObsCU`` galaxy cores."""
         xp = self.xp
@@ -642,6 +682,8 @@ class OnlineAstroPairGenerator:
         cfg = self.config
 
         p_xp, p_np = self._sample_params_xp(batch_size, params)
+        v11_rng = np.random.default_rng(self._param_seed_counter + 4101) if v11_augment else None
+        v11_hard_np = (v11_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.50) if v11_rng is not None else None
         if params is None:
             snr_lo, snr_hi = float(snr_range[0]), float(snr_range[1])
             u_snr = (p_np["snr_db"] - 3.0) / 37.0
@@ -649,7 +691,12 @@ class OnlineAstroPairGenerator:
             p_np["snr_db"] = snr_mapped
             p_xp["snr_db"] = to_backend(snr_mapped, xp, dtype=dt)
             if "seeing_fwhm_px" in p_np:
-                seeing_mapped = np.clip(1.2 + (p_np["seeing_fwhm_px"] - 1.2) * (1.8 / 5.0), 1.2, 3.0)
+                seeing_base = np.clip(1.2 + (p_np["seeing_fwhm_px"] - 1.2) * ((3.0 - 1.2) / 5.0), 1.2, 3.0)
+                if v11_hard_np is not None:
+                    seeing_hard = v11_rng.uniform(0.9, 4.5, size=(batch_size,))  # type: ignore[union-attr]
+                    seeing_mapped = np.where(v11_hard_np, seeing_hard, seeing_base)
+                else:
+                    seeing_mapped = seeing_base
                 p_np["seeing_fwhm_px"] = seeing_mapped
                 p_xp["seeing_fwhm_px"] = to_backend(seeing_mapped, xp, dtype=dt)
             for key in (
@@ -677,7 +724,45 @@ class OnlineAstroPairGenerator:
         stars_clean, star_coords, star_fluxes = self._render_stars_layer(
             batch_size, n_stars, raw_base=0.45, soft_knee=28.0
         )
-        if cfg.enable_halos and "halo_strength" in p_xp:
+        is_elevated_ped_np = None
+        contrast_xp = None
+        if v11_rng is not None and v11_hard_np is not None:
+            stars_clean = stars_clean.copy()
+            area_scale = (cfg.image_size * cfg.image_size) / (256.0 * 256.0)
+            n_dense = max(n_stars, int(round(float(v11_rng.integers(200, 451)) * area_scale)))
+            dense_stars, _, _ = self._render_stars_layer(
+                batch_size, n_dense, canvas_cache={}, raw_base=0.55, soft_knee=30.0
+            )
+            bright_stars, _, _ = self._render_stars_layer(
+                batch_size, 3, canvas_cache={}, raw_base=3.0, soft_knee=18.0
+            )
+            hard_mask_xp = to_backend(v11_hard_np.astype(np.float32)[:, None, None], xp, dtype=dt)
+            dense_sel_np = v11_hard_np & (v11_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.60)
+            dense_mask_xp = to_backend(dense_sel_np.astype(np.float32)[:, None, None], xp, dtype=dt)
+            stars_clean = xp.where(dense_mask_xp > dt(0.5), dense_stars, stars_clean) + bright_stars * hard_mask_xp
+
+            halo_str_xp = to_backend(v11_rng.uniform(0.03, 0.16, size=(batch_size,)).astype(np.float32), xp, dtype=dt)
+            halo_rad_xp = to_backend(v11_rng.uniform(7.0, 20.0, size=(batch_size,)).astype(np.float32), xp, dtype=dt)
+            stars_with_halos = apply_bright_star_halos(
+                stars_clean,
+                halo_str_xp,
+                halo_rad_xp,
+                flux_threshold=1.2,
+                xp=xp,
+                dtype=cfg.dtype,
+            )
+            stars_clean = xp.where(hard_mask_xp > dt(0.5), stars_with_halos, stars_clean)
+
+            low_c_sel = v11_hard_np & (v11_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.25)
+            contrast_np = np.where(
+                low_c_sel,
+                v11_rng.uniform(0.45, 0.90, size=(batch_size,)),
+                1.0,
+            ).astype(np.float32)[:, None, None]
+            contrast_xp = to_backend(contrast_np, xp, dtype=dt)
+            stars_clean = stars_clean * contrast_xp
+            is_elevated_ped_np = (v11_rng.uniform(0.0, 1.0, size=(batch_size, 1, 1)) < 0.15) | low_c_sel[:, None, None]
+        elif cfg.enable_halos and "halo_strength" in p_xp:
             stars_clean = apply_bright_star_halos(
                 stars_clean,
                 p_xp["halo_strength"],
@@ -709,24 +794,43 @@ class OnlineAstroPairGenerator:
             bg_struct = xp.where(use_patch, patches * dt(cfg.nebula_strength * 1.6), nebula)
         else:
             bg_struct = nebula
+        if contrast_xp is not None:
+            bg_struct = bg_struct * contrast_xp
 
         if self.wave_optics is not None:
             corner_psfs = self.wave_optics.generate_corner_psfs(batch_size, p_xp, self.rng)
         else:
             corner_psfs = self._build_corner_psfs(batch_size, p_xp)
 
+        if is_elevated_ped_np is not None:
+            ped_b_np = np.where(
+                is_elevated_ped_np,
+                v11_rng.uniform(0.08, 0.22, size=(batch_size, 1, 1)),  # type: ignore[union-attr]
+                cfg.sky_pedestal,
+            ).astype(np.float32)
+            ped_xp = to_backend(ped_b_np, xp, dtype=dt)
+        else:
+            ped_xp = dt(cfg.sky_pedestal)
+
         stars_conv = self._convolve_spatially_varying(stars_clean * transmission, corner_psfs)
         galaxies_conv = self._convolve_spatially_varying(gal_clean * transmission, corner_psfs)
-        neb_conv = self._convolve_spatially_varying(bg_struct * transmission + dt(cfg.sky_pedestal), corner_psfs)
+        neb_conv = self._convolve_spatially_varying(bg_struct * transmission + ped_xp, corner_psfs)
 
         starless_conv = galaxies_conv + neb_conv
         total_conv = stars_conv + starless_conv
-        total_noisy = self._apply_sensor_noise(total_conv, p_xp)
+        if v11_augment:
+            sig_rms_ref = xp.maximum(xp.std(xp.minimum(total_conv, dt(1.5)), axis=(-2, -1), keepdims=True), dt(1e-5))
+        else:
+            sig_rms_ref = xp.maximum(xp.std(total_conv, axis=(-2, -1), keepdims=True), dt(1e-5))
+        total_noisy = self._apply_sensor_noise(
+            total_conv,
+            p_xp,
+            sig_rms_override=(sig_rms_ref if v11_augment else None),
+        )
         target_stars = stars_conv
         target_starless = total_noisy - target_stars
 
-        sig_rms = xp.maximum(xp.std(total_conv, axis=(-2, -1), keepdims=True), dt(1e-5))
-        noise_est = sig_rms * (dt(10.0) ** (-p_xp["snr_db"][:, None, None] / dt(20.0)))
+        noise_est = sig_rms_ref * (dt(10.0) ** (-p_xp["snr_db"][:, None, None] / dt(20.0)))
         gt_star_mask = (stars_conv > xp.maximum(dt(0.002), dt(1.0) * noise_est)).astype(dt)
         gt_galaxy_core_mask = (galaxies_conv > dt(0.004)).astype(dt)
 
@@ -835,6 +939,7 @@ class OnlineAstroPairGenerator:
         analytic_mix_prob: float = 0.5,
         force_extreme_corners: bool = False,
         nebula_scale: float | None = None,
+        v11_augment: bool = False,
     ) -> dict[str, Any]:
         """Generate spatially varying aberrated ``(input, target, cond_vec)`` Phase 3 deconvolution pairs."""
         xp = self.xp
@@ -842,10 +947,27 @@ class OnlineAstroPairGenerator:
         cfg = self.config
 
         p_xp, p_np = self._sample_params_xp(batch_size, params)
+        v11_rng = np.random.default_rng(self._param_seed_counter + 6101) if v11_augment else None
+        is_low_snr_neg_np = (
+            (v11_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.25)
+            if (v11_rng is not None and not force_extreme_corners)
+            else None
+        )
         if params is None:
-            snr_lo, snr_hi = float(snr_range[0]), float(snr_range[1])
+            eff_snr_range = (5.0, 40.0) if (v11_augment and snr_range == (15.0, 40.0)) else snr_range
+            snr_lo, snr_hi = float(eff_snr_range[0]), float(eff_snr_range[1])
             u_snr = (p_np["snr_db"] - 3.0) / 37.0
             snr_mapped = snr_lo + np.clip(u_snr, 0.0, 1.0) * (snr_hi - snr_lo)
+            if is_low_snr_neg_np is not None:
+                neg_snr = v11_rng.uniform(4.0, 11.0, size=(batch_size,))  # type: ignore[union-attr]
+                snr_mapped = np.where(is_low_snr_neg_np, neg_snr, snr_mapped)
+                if "corr_noise_strength" in p_np:
+                    p_np["corr_noise_strength"] = np.where(
+                        is_low_snr_neg_np,
+                        v11_rng.uniform(0.45, 0.90, size=(batch_size,)),  # type: ignore[union-attr]
+                        p_np["corr_noise_strength"],
+                    )
+                    p_xp["corr_noise_strength"] = to_backend(p_np["corr_noise_strength"], xp, dtype=dt)
             p_np["snr_db"] = snr_mapped
             p_xp["snr_db"] = to_backend(snr_mapped, xp, dtype=dt)
 
@@ -876,13 +998,17 @@ class OnlineAstroPairGenerator:
                 self._param_seed_counter += 1
                 rng_mix = np.random.default_rng(self._param_seed_counter + 7000)
                 fwhm_mix = rng_mix.uniform(3.2, 5.8, size=batch_size)
-                ell_mix = rng_mix.uniform(0.30, 0.78, size=batch_size)
-                coma_mix = rng_mix.uniform(0.20, 0.95, size=batch_size)
+                ell_mix = rng_mix.uniform(0.30, 0.80 if v11_augment else 0.78, size=batch_size)
+                coma_mix = rng_mix.uniform(0.20, 1.15 if v11_augment else 0.95, size=batch_size)
                 psfs_radial = self._build_radial_coma_corner_psfs(
                     batch_size, fwhm_mix, ell_mix, coma_mix, coherent_tilt=False
                 )
                 psfs_tilt = self._build_radial_coma_corner_psfs(
-                    batch_size, fwhm_mix, np.clip(ell_mix + 0.08, 0.35, 0.78), coma_mix, coherent_tilt=True
+                    batch_size,
+                    fwhm_mix,
+                    np.clip(ell_mix + 0.08, 0.35, 0.80 if v11_augment else 0.78),
+                    coma_mix,
+                    coherent_tilt=True,
                 )
                 u_mix = to_backend(rng_mix.uniform(0.0, 1.0, size=(batch_size, 1, 1, 1)), xp, dtype=dt)
                 half_ana = dt(0.5 * analytic_mix_prob)
@@ -1018,10 +1144,33 @@ class OnlineAstroPairGenerator:
         stars_t = stars_clean * transmission_eff
         gal_t = gal_clean * transmission_eff
         neb_t = bg_struct * transmission_eff + dt(cfg.sky_pedestal)
+
+        if is_low_snr_neg_np is not None and bool(np.any(is_low_snr_neg_np)):
+            faint_stars, _, _ = self._render_stars_layer(
+                batch_size, 4, raw_base=0.12, soft_knee=3.0
+            )
+            neg_mask_xp = to_backend(is_low_snr_neg_np.astype(np.float32)[:, None, None], xp, dtype=dt)
+            stars_t = xp.where(neg_mask_xp > dt(0.5), faint_stars * transmission_eff, stars_t)
+            gal_t = xp.where(neg_mask_xp > dt(0.5), dt(0.0), gal_t)
+            neb_t = xp.where(
+                neg_mask_xp > dt(0.5),
+                nebula * dt(0.04) * transmission_eff + dt(cfg.sky_pedestal),
+                neb_t,
+            )
+
         nonstellar_clean = gal_t + neb_t
 
         degraded_nl = self._convolve_spatially_varying(stars_t + nonstellar_clean, corner_psfs)
         degraded_noisy = self._apply_sensor_noise(degraded_nl, p_xp)
+        if is_low_snr_neg_np is not None and bool(np.any(is_low_snr_neg_np)):
+            # Mild quantization / compression-like step perturbation strictly on dark-corner negative inputs
+            q_step = dt(1.0 / 255.0)
+            quant_noisy = xp.round(xp.maximum(degraded_noisy, dt(0.0)) / q_step) * q_step
+            use_q = (
+                is_low_snr_neg_np & (v11_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.5)  # type: ignore[union-attr]
+            )
+            use_q_xp = to_backend(use_q.astype(np.float32)[:, None, None], xp, dtype=dt)
+            degraded_noisy = xp.where(use_q_xp > dt(0.5), quant_noisy, degraded_noisy)
 
         fwhm_star = (dt(1.0) - s_star_xp) * fwhm_iso + s_star_xp * fwhm_sharp_star
         stars_target = self._convolve_isotropic(stars_t, self._build_isotropic_gaussian_psfs(fwhm_star))

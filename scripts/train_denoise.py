@@ -39,6 +39,8 @@ def main() -> None:
     parser.add_argument("--w-wst", type=float, default=0.30)
     parser.add_argument("--w-phot", type=float, default=0.45)
     parser.add_argument("--w-grad", type=float, default=0.15)
+    parser.add_argument("--w-pinpoint", type=float, default=0.0)
+    parser.add_argument("--v11-augment", action="store_true")
     parser.add_argument("--output", type=str, default="checkpoints/denoise_nafnet_phase1.pt")
     parser.add_argument("--report", type=str, default="reports/phase1_denoise_train.json")
     parser.add_argument("--resume", type=str, default=None)
@@ -62,6 +64,7 @@ def main() -> None:
         w_wst=args.w_wst,
         w_phot=args.w_phot,
         w_grad=args.w_grad,
+        w_pinpoint=args.w_pinpoint,
     ).to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -110,7 +113,7 @@ def main() -> None:
 
     for step in range(1, args.steps + 1):
         model.train()
-        batch = train_gen.generate_batch(args.batch_size, return_noiseless=True)
+        batch = train_gen.generate_batch(args.batch_size, return_noiseless=True, v11_augment=args.v11_augment)
         degraded = batch["degraded"].to(device, non_blocking=True)
         noiseless = batch["degraded_noiseless"].to(device, non_blocking=True)
 

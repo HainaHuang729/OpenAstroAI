@@ -23,6 +23,7 @@ class DeconvCompositeLoss(nn.Module):
         w_anti_ring: float = 1.5,
         w_phot: float = 0.4,
         w_wst: float = 0.20,
+        w_low_snr_quiet: float = 0.0,
     ) -> None:
         super().__init__()
         self.asinh_scale = float(asinh_scale)
@@ -31,6 +32,7 @@ class DeconvCompositeLoss(nn.Module):
         self.w_anti_ring = float(w_anti_ring)
         self.w_phot = float(w_phot)
         self.w_wst = float(w_wst)
+        self.w_low_snr_quiet = float(w_low_snr_quiet)
 
         self.wst = WaveletScattering2D(j_max=3, l_angles=4, eps=1e-12)
         triu_idx = torch.triu_indices(3, 3, offset=1)
@@ -102,6 +104,18 @@ class DeconvCompositeLoss(nn.Module):
             + self.w_phot * loss_phot
             + self.w_wst * loss_wst
         )
+        loss_quiet_val = 0.0
+        if self.w_low_snr_quiet > 0.0:
+            sky_dx = sky[:, :, :, 1:] * sky[:, :, :, :-1]
+            sky_dy = sky[:, :, 1:, :] * sky[:, :, :-1, :]
+            sky_grad_mse = 0.5 * (
+                (sky_dx * (dx_p - dx_t) ** 2).mean() + (sky_dy * (dy_p - dy_t) ** 2).mean()
+            )
+            speckle_pen = (sky * (F.relu(y_p - y_t - 0.015) ** 2)).mean()
+            loss_quiet = speckle_pen + 0.5 * sky_grad_mse
+            total = total + self.w_low_snr_quiet * loss_quiet
+            loss_quiet_val = float(loss_quiet.detach().item())
+
         metrics = {
             "loss_total": float(total.detach().item()),
             "loss_asinh": float(loss_asinh.detach().item()),
@@ -109,5 +123,6 @@ class DeconvCompositeLoss(nn.Module):
             "loss_anti_ring": float(loss_anti_ring.detach().item()),
             "loss_phot": float(loss_phot.detach().item()),
             "loss_wst": float(loss_wst.detach().item()),
+            "loss_low_snr_quiet": loss_quiet_val,
         }
         return total, metrics

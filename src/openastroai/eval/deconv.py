@@ -470,3 +470,70 @@ def evaluate_corner_coma_stress_test(
         "corner_ell_deconv_median": round(float(np.median(ell_dc)) if ell_dc else 0.0, 4),
         "corner_fwhm_shrink_pct": round(float(np.median(fwhm_shrink)) if fwhm_shrink else 0.0, 3),
     }
+
+
+@torch.no_grad()
+def evaluate_deconv_low_snr_stress_test(
+    deconv_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    generator: Any,
+    *,
+    n_batches: int = 4,
+    batch_size: int = 4,
+    seed: int = 7500,
+) -> dict[str, float]:
+    """Stress test Deconv on low-SNR star-poor dark corners for zero hallucinated speckles."""
+    generator._param_seed_counter = int(seed)
+    generator.rng = _xp_rng(generator.xp, int(seed))
+
+    peak_ratios: list[float] = []
+    false_speckles_per_scene: list[int] = []
+    sky_grad_ratios: list[float] = []
+
+    for _ in range(n_batches):
+        batch = generator.generate_deconv_batch(
+            batch_size,
+            snr_range=(5.0, 9.0),
+            nebula_scale=0.04,
+            n_stars_override=3,
+            n_galaxies_override=0,
+            cond_override=(1.0, 0.85, 0.65),
+            v11_augment=True,
+        )
+        inp = batch["input"]
+        tgt = batch["target"]
+        cond = batch["cond_vec"]
+        star_m = batch["star_mask"][:, 0].detach().cpu().numpy() > 0.5
+        pred = deconv_fn(inp, cond).float()
+
+        inp_np = inp[:, 0].detach().cpu().numpy()
+        pred_np = pred[:, 0].detach().cpu().numpy()
+        tgt_np = tgt[:, 0].detach().cpu().numpy()
+
+        for i in range(batch_size):
+            sky = ~star_m[i]
+            bg_in = float(np.median(inp_np[i][sky]))
+            sig_in = max(1.4826 * float(np.median(np.abs(inp_np[i][sky] - bg_in))), 1e-6)
+            p_max_in = max(float(np.max(inp_np[i])), 1e-6)
+            p_max_out = float(np.max(pred_np[i]))
+            peak_ratios.append(p_max_out / p_max_in)
+
+            spurious = sky & ((pred_np[i] - tgt_np[i]) > 6.0 * sig_in)
+            false_speckles_per_scene.append(int(np.sum(spurious)))
+
+            gx_in = np.diff(inp_np[i], axis=-1)
+            gy_in = np.diff(inp_np[i], axis=-2)
+            gx_out = np.diff(pred_np[i], axis=-1)
+            gy_out = np.diff(pred_np[i], axis=-2)
+            g_in = float(np.sqrt(np.mean(gx_in ** 2) + np.mean(gy_in ** 2)))
+            g_out = float(np.sqrt(np.mean(gx_out ** 2) + np.mean(gy_out ** 2)))
+            sky_grad_ratios.append(g_out / max(g_in, 1e-8))
+
+    return {
+        "n_low_snr_scenes": int(n_batches * batch_size),
+        "low_snr_max_peak_ratio": round(float(np.max(peak_ratios)) if peak_ratios else 1.0, 4),
+        "low_snr_median_peak_ratio": round(float(np.median(peak_ratios)) if peak_ratios else 1.0, 4),
+        "low_snr_false_speckles_mean": round(
+            float(np.mean(false_speckles_per_scene)) if false_speckles_per_scene else 0.0, 2
+        ),
+        "low_snr_sky_grad_ratio": round(float(np.median(sky_grad_ratios)) if sky_grad_ratios else 1.0, 4),
+    }

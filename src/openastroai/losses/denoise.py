@@ -22,6 +22,7 @@ class DenoiseCompositeLoss(nn.Module):
         w_wst: float = 0.30,
         w_phot: float = 0.45,
         w_grad: float = 0.15,
+        w_pinpoint: float = 0.0,
         aperture_kernels: tuple[int, ...] = (5, 11),
     ) -> None:
         super().__init__()
@@ -30,6 +31,7 @@ class DenoiseCompositeLoss(nn.Module):
         self.w_wst = float(w_wst)
         self.w_phot = float(w_phot)
         self.w_grad = float(w_grad)
+        self.w_pinpoint = float(w_pinpoint)
         self.aperture_kernels = tuple(int(k) for k in aperture_kernels)
 
         self.wst = WaveletScattering2D(j_max=3, l_angles=4, eps=1e-12)
@@ -111,11 +113,32 @@ class DenoiseCompositeLoss(nn.Module):
             + self.w_phot * loss_phot
             + self.w_grad * loss_grad
         )
+        loss_pin_val = 0.0
+        if self.w_pinpoint > 0.0:
+            ap3_p = F.avg_pool2d(pred_f, kernel_size=3, stride=1, padding=1)
+            ap3_t = F.avg_pool2d(target_f, kernel_size=3, stride=1, padding=1)
+            pin_mask = (ap3_t > (local_bg + 0.004)).float()
+            detail_w = (0.5 + detail).view(b, 1, 1, 1)
+            pin_peak = (
+                detail_w * pin_mask * (ap3_p - ap3_t).abs() / (ap3_t.abs() + 0.01)
+            ).mean()
+            gx_t = y_t[:, :, :, 1:] - y_t[:, :, :, :-1]
+            gy_t = y_t[:, :, 1:, :] - y_t[:, :, :-1, :]
+            fil_x = (gx_t.abs() > 0.015).float()
+            fil_y = (gy_t.abs() > 0.015).float()
+            fil_grad = 0.5 * (
+                (detail_w * fil_x * grad_x.abs()).mean() + (detail_w * fil_y * grad_y.abs()).mean()
+            )
+            loss_pin = pin_peak + 1.5 * fil_grad
+            total = total + self.w_pinpoint * loss_pin
+            loss_pin_val = float(loss_pin.detach().item())
+
         metrics = {
             "loss_total": float(total.detach().item()),
             "loss_asinh": float(loss_asinh.detach().item()),
             "loss_wst": float(loss_wst.detach().item()),
             "loss_phot": float(loss_phot.detach().item()),
             "loss_grad": float(loss_grad.detach().item()),
+            "loss_pinpoint": loss_pin_val,
         }
         return total, metrics

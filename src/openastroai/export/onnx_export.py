@@ -26,7 +26,7 @@ TASK_SPECS: dict[str, dict[str, Any]] = {
         "input_names": ("image", "cond"),
         "output_names": ("denoised",),
         "cond_dim": 2,
-        "default_cond": (1.0, 0.5),
+        "default_cond": (1.0, 0.65),
         "default_tiling": {"tile_size": 512, "overlap": 32, "guard_margin": 0},
         "coreml_tiling": {"tile_size": 512, "overlap": 32, "guard_margin": 0},
     },
